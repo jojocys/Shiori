@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "description": "Inputs for the Shiori Wine runtime overlay. Every download is verified against sha256 before use.",
+  "components": {
+    "wine-source": {
+      "version": "11.0",
+      "url": "https://dl.winehq.org/wine/source/11.0/wine-11.0.tar.xz",
+      "file": "wine-11.0.tar.xz",
+      "sha256": "c07a6857933c1fc60dff5448d79f39c92481c1e9db5aa628db9d0358446e0701",
+      "size": 33172240,
+      "note": "sha512 matches https://dl.winehq.org/wine/source/11.0/sha512sums.asc (a2c3db14f8cf0d19...). Must match the Wine 11.0 build embedded from Wine Stable.app (Gcenx), because the PE side talks to its winegstreamer.so.",
+      "patches": [
+        "patches/wine-11.0/winegstreamer-cpu-video-output.patch"
+      ]
+    },
+    "llvm-mingw": {
+      "version": "20261202",
+      "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-macos-universal.tar.xz",
+      "file": "llvm-mingw-20261202-ucrt-macos-universal.tar.xz",
+      "sha256": "cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa",
+      "size": 125008428
+    },
+    "dxmt": {
+      "version": "0.80",
+      "url": "https://github.com/3Shain/dxmt/releases/download/v0.80/dxmt-v0.80-builtin.tar.gz",
+      "file": "dxmt-v0.80-builtin.tar.gz",
+      "sha256": "8f260e36b5739e68f3bad613381441385c4dc7b85b78ba8de653d5a6a264529d",
+      "size": 18681669,
+      "note": "Only a 'builtin' build is published. Wine loads its own lib/wine copy instead of a builtin-marked DLL found in system32 (WineD3D silently stays in use) and refuses one next to a game exe under a 'native' override (the game fails to start). The translation DLLs copied to CompatLayers therefore have the 'Wine builtin DLL' PE marker cleared so Wine loads them as native; winemetal.dll stays builtin in Wine's lib dir.",
+      "clear_builtin_marker_under": "CompatLayers/",
+      "files": {
+        "v0.80/x86_64-windows/winemetal.dll": "wine/lib/wine/x86_64-windows/winemetal.dll",
+        "v0.80/i386-windows/winemetal.dll": "wine/lib/wine/i386-windows/winemetal.dll",
+        "v0.80/x86_64-unix/winemetal.so": "wine/lib/wine/x86_64-unix/winemetal.so",
+        "v0.80/x86_64-windows/d3d11.dll": "CompatLayers/dxmt/x64/d3d11.dll",
+        "v0.80/x86_64-windows/dxgi.dll": "CompatLayers/dxmt/x64/dxgi.dll",
+        "v0.80/x86_64-windows/d3d10core.dll": "CompatLayers/dxmt/x64/d3d10core.dll",
+        "v0.80/i386-windows/d3d11.dll": "CompatLayers/dxmt/x86/d3d11.dll",
+        "v0.80/i386-windows/dxgi.dll": "CompatLayers/dxmt/x86/dxgi.dll",
+        "v0.80/i386-windows/d3d10core.dll": "CompatLayers/dxmt/x86/d3d10core.dll"
+      }
+    },
+    "dxvk": {
+      "version": "1.10.3-20230507-repack",
+      "url": "https://github.com/Gcenx/DXVK-macOS/releases/download/v1.10.3-20230507-repack/dxvk-macOS-async-v1.10.3-20230507-repack.tar.gz",
+      "file": "dxvk-macOS-async-v1.10.3-20230507-repack.tar.gz",
+      "sha256": "acd1520ad105d8ef124a09c8e11a259a5dc8bdc565ad18e0e52693f9807b2477",
+      "size": 2793443,
+      "note": "Plain (non-builtin) PE DLLs. The repack intentionally ships no dxgi.dll/d3d9.dll ('they shouldn't be used on macOS'); Wine's own dxgi is used with DXVK.",
+      "files": {
+        "dxvk-macOS-async-v1.10.3-20230507-repack/x64/d3d11.dll": "CompatLayers/dxvk/x64/d3d11.dll",
+        "dxvk-macOS-async-v1.10.3-20230507-repack/x64/d3d10core.dll": "CompatLayers/dxvk/x64/d3d10core.dll",
+        "dxvk-macOS-async-v1.10.3-20230507-repack/x32/d3d11.dll": "CompatLayers/dxvk/x86/d3d11.dll",
+        "dxvk-macOS-async-v1.10.3-20230507-repack/x32/d3d10core.dll": "CompatLayers/dxvk/x86/d3d10core.dll"
+      }
+    }
+  },
+  "wine_builds": {
+    "dlls/winegstreamer/x86_64-windows/winegstreamer.dll": {"dest": "wine/lib/wine/x86_64-windows/winegstreamer.dll", "required": true},
+    "dlls/winegstreamer/i386-windows/winegstreamer.dll": {"dest": "wine/lib/wine/i386-windows/winegstreamer.dll", "required": false}
+  }
+}

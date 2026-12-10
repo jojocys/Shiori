@@ -29,6 +29,8 @@ PACKAGE_BIN="$ROOT_DIR/.build/release/Shiori"
 ICON_SOURCE="$ROOT_DIR/assets/Shiori.icns"
 ICON_NAME="$APP_NAME.icns"
 WINE_SOURCE_APP="${EMBED_WINE_APP_PATH:-}"
+RUNTIME_OVERLAY_DIR="${RUNTIME_OVERLAY_OUT:-$ROOT_DIR/dist/runtime-overlay}"
+COMPAT_LAYERS_DIR="$RESOURCES_DIR/CompatLayers"
 XQUARTZ_SOURCE_PKG="${EMBED_XQUARTZ_PKG_PATH:-}"
 
 mkdir -p "$DIST_DIR"
@@ -136,8 +138,11 @@ if [[ ! -d "$SPARKLE_FRAMEWORK_SOURCE" ]]; then
   exit 1
 fi
 
+echo "[2.5/7] Building Wine runtime overlay (patched winegstreamer, DXMT, DXVK)..."
+RUNTIME_OVERLAY_OUT="$RUNTIME_OVERLAY_DIR" "$ROOT_DIR/scripts/build_runtime_overlay.sh"
+
 echo "[3/7] Assembling .app bundle..."
-/usr/bin/python3 "$ROOT_DIR/scripts/release.py" record-inputs "$DIST_DIR/build-inputs.json" "$WINE_SOURCE_APP" "$XQUARTZ_SOURCE_PKG" "$EMULATOR_SOURCE_APP"
+/usr/bin/python3 "$ROOT_DIR/scripts/release.py" record-inputs "$DIST_DIR/build-inputs.json" "$WINE_SOURCE_APP" "$XQUARTZ_SOURCE_PKG" "$EMULATOR_SOURCE_APP" --overlay "$RUNTIME_OVERLAY_DIR"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$FRAMEWORKS_DIR" "$EMBEDDED_WINE_DIR" "$INSTALLERS_DIR"
 cp "$PACKAGE_BIN" "$MACOS_DIR/$EXECUTABLE_NAME"
@@ -154,6 +159,23 @@ install_name_tool -add_rpath "@executable_path/../Frameworks" "$MACOS_DIR/$EXECU
 echo "[4/7] Embedding Wine runtime..."
 WINE_APP_NAME="$(basename "$WINE_SOURCE_APP")"
 ditto "$WINE_SOURCE_APP" "$EMBEDDED_WINE_DIR/$WINE_APP_NAME"
+# Runtime overlay: patched winegstreamer.dll (CPU video output unless HardwareVideoOutput=Y),
+# DXMT winemetal.dll/.so into Wine's lib dirs, and D3D10/11 translation layers kept aside in
+# CompatLayers so Wine's own d3d11.dll/dxgi.dll (WineD3D) stay untouched as the fallback.
+# CompatLayers DLLs have Wine's builtin PE marker cleared (see build_runtime_overlay.sh);
+# release.py verify-inputs rejects any that still carry it.
+EMBEDDED_WINE_LIB="$EMBEDDED_WINE_DIR/$WINE_APP_NAME/Contents/Resources/wine/lib/wine"
+if [[ ! -d "$EMBEDDED_WINE_LIB/x86_64-windows" || ! -d "$EMBEDDED_WINE_LIB/x86_64-unix" ]]; then
+  echo "Unexpected Wine layout, cannot apply runtime overlay: $EMBEDDED_WINE_LIB" >&2
+  exit 1
+fi
+WINED3D_D3D11_SHA="$(shasum -a 256 "$EMBEDDED_WINE_LIB/x86_64-windows/d3d11.dll" | awk '{print $1}')"
+ditto "$RUNTIME_OVERLAY_DIR/wine/lib/wine" "$EMBEDDED_WINE_LIB"
+ditto "$RUNTIME_OVERLAY_DIR/CompatLayers" "$COMPAT_LAYERS_DIR"
+if [[ "$(shasum -a 256 "$EMBEDDED_WINE_LIB/x86_64-windows/d3d11.dll" | awk '{print $1}')" != "$WINED3D_D3D11_SHA" ]]; then
+  echo "Runtime overlay must not replace Wine's own d3d11.dll." >&2
+  exit 1
+fi
 "$ROOT_DIR/scripts/build_wine_dock_adapter.sh" "$RESOURCES_DIR/libShioriWineDock.dylib"
 if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "$EMBEDDED_WINE_DIR/$WINE_APP_NAME" >/dev/null 2>&1 || true
@@ -200,10 +222,12 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleDevelopmentRegion</key>
-  <string>zh-Hans</string>
+  <string>en</string>
   <key>CFBundleLocalizations</key>
   <array>
     <string>zh-Hans</string>
+    <string>zh-Hant</string>
+    <string>ja</string>
     <string>en</string>
   </array>
   <key>LSMinimumSystemVersion</key>
@@ -245,7 +269,7 @@ echo "[6/7] Signing nested code and App..."
 codesign --verify --deep --strict --verbose=1 "$APP_BUNDLE"
 
 echo "[7/7] App ready; run make_dmg.sh to create the release package."
-/usr/bin/python3 "$ROOT_DIR/scripts/release.py" verify-inputs "$DIST_DIR/build-inputs.json"
+/usr/bin/python3 "$ROOT_DIR/scripts/release.py" verify-inputs "$DIST_DIR/build-inputs.json" --app "$APP_BUNDLE"
 echo "App bundle: $APP_BUNDLE"
 echo "Version: $APP_VERSION ($BUILD_NUMBER)"
 echo "Bundle ID: $BUNDLE_ID"

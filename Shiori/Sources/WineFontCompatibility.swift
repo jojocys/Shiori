@@ -7,8 +7,8 @@ enum WineFontCompatibilityProfile: String, Codable, Sendable {
 
     var title: String {
         switch self {
-        case .simplifiedChinese: return "简体中文"
-        case .japanese: return "日文"
+        case .simplifiedChinese: return AppLanguage.text("简体中文")
+        case .japanese: return AppLanguage.text("日文")
         }
     }
 
@@ -64,19 +64,19 @@ enum WineFontCompatibilityError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .prefixMissing:
-            return "当前游戏没有可用的 Wine Prefix。"
+            return AppLanguage.text("当前游戏没有可用的 Wine Prefix。")
         case .wineMissing:
-            return "未找到当前 Shiori 使用的 Wine 执行文件。"
+            return AppLanguage.text("未找到当前 Shiori 使用的 Wine 执行文件。")
         case .compatibleFontMissing(let profile):
-            return "macOS 中未找到可用于\(profile.title)的兼容字体。"
+            return AppLanguage.text("macOS 中未找到可用于{1}的兼容字体。", "\(profile.title)")
         case .commandTimedOut:
-            return "Wine 字体修复命令超时。请结束该 Prefix 中卡住的 Windows 程序后重试。"
+            return AppLanguage.text("Wine 字体修复命令超时。请结束该 Prefix 中卡住的 Windows 程序后重试。")
         case .commandFailed(let detail):
-            return "Wine 字体修复命令失败：\(detail)"
+            return AppLanguage.text("Wine 字体修复命令失败：{1}", "\(detail)")
         case .recordReadFailed(let detail):
-            return "无法读取现有字体修复记录：\(detail)。未修改 Prefix。"
+            return AppLanguage.text("无法读取现有字体修复记录：{1}。未修改 Prefix。", "\(detail)")
         case .recordWriteFailed(let detail):
-            return "字体映射已写入，但无法保存回滚记录：\(detail)"
+            return AppLanguage.text("字体映射已写入，但无法保存回滚记录：{1}", "\(detail)")
         }
     }
 }
@@ -156,9 +156,9 @@ enum WineFontCompatibility {
 
         if plan.changes.isEmpty {
             let preserved = plan.preservedNames.count
-            let suffix = preserved == 0 ? "" : "；保留了 \(preserved) 项已有自定义映射"
+            let suffix = preserved == 0 ? "" : AppLanguage.text("；保留了 {1} 项已有自定义映射", "\(preserved)")
             return WineFontCompatibilityReport(
-                summary: "中日文字体兼容已经就绪（\(targetFamily)）\(suffix)。",
+                summary: AppLanguage.text("中日文字体兼容已经就绪（{1}）{2}。", "\(targetFamily)", "\(suffix)"),
                 changedCount: 0,
                 preservedCount: preserved
             )
@@ -201,9 +201,9 @@ enum WineFontCompatibility {
         }
 
         let preserved = plan.preservedNames.count
-        let suffix = preserved == 0 ? "" : "；保留了 \(preserved) 项已有自定义映射"
+        let suffix = preserved == 0 ? "" : AppLanguage.text("；保留了 {1} 项已有自定义映射", "\(preserved)")
         return WineFontCompatibilityReport(
-            summary: "已写入 \(plan.changes.count) 项中日文字体映射（\(targetFamily)）\(suffix)。请重启游戏验证。",
+            summary: AppLanguage.text("已写入 {1} 项中日文字体映射（{2}）{3}。请重启游戏验证。", "\(plan.changes.count)", "\(targetFamily)", "\(suffix)"),
             changedCount: plan.changes.count,
             preservedCount: preserved
         )
@@ -232,9 +232,9 @@ enum WineFontCompatibility {
         try importRegistryValues(restoreValues, wineBinary: wineBinary, prefixPath: prefixPath)
 
         try? FileManager.default.removeItem(at: recordURL(prefixPath: prefixPath))
-        let suffix = preservedCount == 0 ? "" : "；保留了 \(preservedCount) 项后来被修改的设置"
+        let suffix = preservedCount == 0 ? "" : AppLanguage.text("；保留了 {1} 项后来被修改的设置", "\(preservedCount)")
         return WineFontCompatibilityReport(
-            summary: "已撤销 \(restoreValues.count) 项 Shiori 字体映射\(suffix)。请重启游戏验证。",
+            summary: AppLanguage.text("已撤销 {1} 项 Shiori 字体映射{2}。请重启游戏验证。", "\(restoreValues.count)", "\(suffix)"),
             changedCount: restoreValues.count,
             preservedCount: preservedCount
         )
@@ -288,16 +288,7 @@ enum WineFontCompatibility {
     }
 
     static func parseRegistryQuery(_ output: String) -> [String: String] {
-        var values: [String: String] = [:]
-        for line in output.split(whereSeparator: \Character.isNewline) {
-            let parts = line.split(whereSeparator: \Character.isWhitespace).map(String.init)
-            guard let typeIndex = parts.firstIndex(where: { $0.hasPrefix("REG_") }), typeIndex > 0,
-                  typeIndex + 1 < parts.count else { continue }
-            let name = parts[..<typeIndex].joined(separator: " ")
-            let value = parts[(typeIndex + 1)...].joined(separator: " ")
-            values[name] = value
-        }
-        return values
+        WineRegistry.parseQuery(output)
     }
 
     private static func appendPlannedChange(
@@ -344,8 +335,7 @@ enum WineFontCompatibility {
     }
 
     private static func registryValue(named name: String, in values: [String: String]) -> String? {
-        if let exact = values[name] { return exact }
-        return values.first(where: { $0.key.caseInsensitiveCompare(name) == .orderedSame })?.value
+        WineRegistry.value(named: name, in: values)
     }
 
     private static func queryRegistryKey(
@@ -353,18 +343,9 @@ enum WineFontCompatibility {
         wineBinary: String,
         prefixPath: String
     ) throws -> [String: String] {
-        let result = try runWine(
-            wineBinary: wineBinary,
-            arguments: ["reg", "query", key],
-            prefixPath: prefixPath
-        )
-        if result.status == 0 { return parseRegistryQuery(result.output) }
-
-        let lower = result.output.lowercased()
-        if lower.contains("unable to find") || lower.contains("not found") || lower.contains("找不到") {
-            return [:]
+        try mappingRegistryErrors {
+            try WineRegistry.query(key: key, wineBinary: wineBinary, prefixPath: prefixPath, timeout: commandTimeout)
         }
-        throw WineFontCompatibilityError.commandFailed(result.output.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private static func importRegistryValues(
@@ -372,101 +353,37 @@ enum WineFontCompatibility {
         wineBinary: String,
         prefixPath: String
     ) throws {
-        guard !values.isEmpty else { return }
-        let registryURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("shiori-font-\(UUID().uuidString).reg")
-        defer { try? FileManager.default.removeItem(at: registryURL) }
-        try makeRegistryData(values).write(to: registryURL, options: .atomic)
-
-        let result = try runWine(
-            wineBinary: wineBinary,
-            arguments: ["reg", "import", registryURL.path],
-            prefixPath: prefixPath
-        )
-        guard result.status == 0 else {
-            throw WineFontCompatibilityError.commandFailed(result.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        try mappingRegistryErrors {
+            try WineRegistry.importValues(
+                values.map { WineRegistryValue(key: $0.key, name: $0.name, value: $0.value) },
+                wineBinary: wineBinary,
+                prefixPath: prefixPath,
+                timeout: commandTimeout
+            )
         }
     }
 
     static func makeRegistryData(
         _ values: [(key: String, name: String, value: String?)]
     ) throws -> Data {
-        var lines = ["Windows Registry Editor Version 5.00", ""]
-        let grouped = Dictionary(grouping: values) { $0.key }
-        for key in grouped.keys.sorted() {
-            lines.append("[\(expandedRegistryKey(key))]")
-            for entry in (grouped[key] ?? []).sorted(by: { $0.name < $1.name }) {
-                let name = escapedRegistryString(entry.name)
-                if let value = entry.value {
-                    lines.append("\"\(name)\"=\"\(escapedRegistryString(value))\"")
-                } else {
-                    lines.append("\"\(name)\"=-")
-                }
-            }
-            lines.append("")
+        guard let data = WineRegistry.makeImportData(
+            values.map { WineRegistryValue(key: $0.key, name: $0.name, value: $0.value) }
+        ) else {
+            throw WineFontCompatibilityError.commandFailed(AppLanguage.text("无法生成 Unicode 注册表文件"))
         }
-
-        guard var data = lines.joined(separator: "\r\n").data(using: .utf16LittleEndian) else {
-            throw WineFontCompatibilityError.commandFailed("无法生成 Unicode 注册表文件")
-        }
-        data.insert(contentsOf: [0xff, 0xfe], at: 0)
         return data
     }
 
-    private static func expandedRegistryKey(_ key: String) -> String {
-        if key.hasPrefix("HKCU\\") { return key.replacingOccurrences(of: "HKCU\\", with: "HKEY_CURRENT_USER\\") }
-        if key.hasPrefix("HKLM\\") { return key.replacingOccurrences(of: "HKLM\\", with: "HKEY_LOCAL_MACHINE\\") }
-        return key
-    }
-
-    private static func escapedRegistryString(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-    }
-
-    private static func runWine(
-        wineBinary: String,
-        arguments: [String],
-        prefixPath: String
-    ) throws -> (status: Int32, output: String) {
-        let process = Process()
-        let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("shiori-wine-command-\(UUID().uuidString).log")
-        guard FileManager.default.createFile(atPath: outputURL.path, contents: nil),
-              let outputHandle = try? FileHandle(forWritingTo: outputURL) else {
-            throw WineFontCompatibilityError.commandFailed("无法创建临时命令日志")
-        }
-        defer {
-            try? outputHandle.close()
-            try? FileManager.default.removeItem(at: outputURL)
-        }
-        process.executableURL = URL(fileURLWithPath: wineBinary)
-        process.arguments = arguments
-        var environment = ProcessInfo.processInfo.environment
-        environment["WINEPREFIX"] = prefixPath
-        environment["WINEDEBUG"] = "-all"
-        environment["LANG"] = "C"
-        environment["LC_ALL"] = "C"
-        environment["MVK_CONFIG_LOG_LEVEL"] = "0"
-        process.environment = environment
-        process.standardOutput = outputHandle
-        process.standardError = outputHandle
-
-        let finished = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in finished.signal() }
+    private static func mappingRegistryErrors<T>(_ body: () throws -> T) throws -> T {
         do {
-            try process.run()
-        } catch {
-            throw WineFontCompatibilityError.commandFailed(error.localizedDescription)
+            return try body()
+        } catch let error as WineRegistryError {
+            switch error {
+            case .wineMissing: throw WineFontCompatibilityError.wineMissing
+            case .commandTimedOut: throw WineFontCompatibilityError.commandTimedOut
+            case .commandFailed(let detail): throw WineFontCompatibilityError.commandFailed(detail)
+            }
         }
-        guard finished.wait(timeout: .now() + commandTimeout) == .success else {
-            process.terminate()
-            throw WineFontCompatibilityError.commandTimedOut
-        }
-        try? outputHandle.synchronize()
-        let data = (try? Data(contentsOf: outputURL)) ?? Data()
-        return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
     private static func recordURL(prefixPath: String) -> URL {
@@ -479,7 +396,7 @@ enum WineFontCompatibility {
         decoder.dateDecodingStrategy = .iso8601
         let record = try decoder.decode(WineFontRepairRecord.self, from: data)
         guard record.version == WineFontRepairRecord.currentVersion else {
-            throw WineFontCompatibilityError.recordReadFailed("不支持的记录版本 \(record.version)")
+            throw WineFontCompatibilityError.recordReadFailed(AppLanguage.text("不支持的记录版本 {1}", "\(record.version)"))
         }
         return record
     }

@@ -226,7 +226,7 @@ final class ShioriUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, @prec
             return
         }
         guard let controller else {
-            UpdateInstallationGate.show("检查更新不可用", "请使用安装到应用程序目录的 Shiori 正式 App。源码运行不支持应用内更新。")
+            UpdateInstallationGate.show(AppLanguage.text("检查更新不可用"), AppLanguage.text("请使用安装到应用程序目录的 Shiori 正式 App。源码运行不支持应用内更新。"))
             return
         }
         guard controller.updater.canCheckForUpdates else { return }
@@ -246,7 +246,7 @@ final class ShioriUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, @prec
     private func probeForUpdates(showUnavailableAlert: Bool = true) -> UpdateInformationProbeResult {
         guard let informationClient else {
             if showUnavailableAlert {
-                UpdateInstallationGate.show("检查更新不可用", "请使用安装到应用程序目录的 Shiori 正式 App。源码运行不支持应用内更新。")
+                UpdateInstallationGate.show(AppLanguage.text("检查更新不可用"), AppLanguage.text("请使用安装到应用程序目录的 Shiori 正式 App。源码运行不支持应用内更新。"))
             }
             return .unavailable
         }

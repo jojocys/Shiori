@@ -1,0 +1,81 @@
+--- a/dlls/winegstreamer/Makefile.in
++++ b/dlls/winegstreamer/Makefile.in
+@@ -1,7 +1,7 @@
+ MODULE    = winegstreamer.dll
+ UNIXLIB   = winegstreamer.so
+ IMPORTLIB = winegstreamer
+-IMPORTS   = strmbase ole32 oleaut32 msdmo msvcrt user32
++IMPORTS   = strmbase ole32 oleaut32 msdmo msvcrt user32 advapi32
+ DELAYIMPORTS = mfplat mf
+ UNIX_CFLAGS  = $(GSTREAMER_CFLAGS)
+ UNIX_LIBS    = $(GSTREAMER_LIBS) $(PTHREAD_LIBS)
+--- a/dlls/winegstreamer/video_decoder.c
++++ b/dlls/winegstreamer/video_decoder.c
+@@ -26,6 +26,7 @@
+ #include "mftransform.h"
+ #include "mediaerr.h"
+ #include "wmcodecdsp.h"
++#include "winreg.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -87,6 +88,7 @@
+ 
+     IMFAttributes *attributes;
+     IMFAttributes *output_attributes;
++    BOOL d3d_aware;
+ 
+     UINT input_type_count;
+     const GUID *const *input_types;
+@@ -841,6 +843,12 @@
+     switch (message)
+     {
+     case MFT_MESSAGE_SET_D3D_MANAGER:
++        if (param && !decoder->d3d_aware)
++        {
++            /* Like a Windows MFT that is not D3D aware. */
++            TRACE("Hardware video output is disabled, rejecting D3D manager %p.\n", (void *)param);
++            return E_NOTIMPL;
++        }
+         if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(decoder->allocator, (IUnknown *)param)))
+             return hr;
+ 
+@@ -1627,6 +1635,21 @@
+     property_store_Commit,
+ };
+ 
++/* Shiori: NV12 frames delivered in D3D11 textures render green or black with
++ * the D3D11 implementations available on macOS, so the decoder only
++ * advertises D3D awareness when HKCU\Software\Wine\Shiori\MediaFoundation
++ * HardwareVideoOutput is "Y". Otherwise callers get system memory samples. */
++static BOOL hardware_video_output_enabled(void)
++{
++    WCHAR value[8];
++    DWORD size = sizeof(value);
++
++    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Wine\\Shiori\\MediaFoundation",
++            L"HardwareVideoOutput", RRF_RT_REG_SZ, NULL, value, &size))
++        return FALSE;
++    return value[0] == 'Y' && !value[1];
++}
++
+ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, UINT input_type_count,
+         const GUID *const *output_types, UINT output_type_count, IUnknown *outer, struct video_decoder **out)
+ {
+@@ -1651,10 +1674,14 @@
+     if (FAILED(hr = MFCreateAttributes(&decoder->attributes, 16)))
+         goto failed;
+     if (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_LOW_LATENCY, FALSE))
+-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, TRUE))
+-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, TRUE))
+             || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes,
+                     &MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER, FALSE)))
++        goto failed;
++    decoder->d3d_aware = hardware_video_output_enabled();
++    TRACE("D3D aware output %s.\n", decoder->d3d_aware ? "enabled" : "disabled");
++    if (decoder->d3d_aware
++            && (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, TRUE))
++            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, TRUE))))
+         goto failed;
+ 
+     if (FAILED(hr = MFCreateAttributes(&decoder->output_attributes, 0)))

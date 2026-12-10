@@ -149,5 +149,107 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 r.verify_inputs(inputs)
 
+    MACHO = b"\xcf\xfa\xed\xfe" + b"\0" * 28
+    PE = b"MZ" + b"\0" * 62
+
+    def make_overlay(self, root):
+        overlay = root / "overlay"
+        files = {}
+        for rel in r.OVERLAY_REQUIRED:
+            path = overlay / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((self.MACHO if rel.endswith(".so") else self.PE) + rel.encode())
+            files[rel] = r.sha(path)
+        (overlay / r.OVERLAY_MANIFEST).write_text(json.dumps({"stamp": "s", "files": files}))
+        return overlay
+
+    def install_overlay(self, overlay, app):
+        wine_lib = app / "Contents/Resources/EmbeddedWine/Wine Stable.app/Contents/Resources/wine"
+        for rel in r.OVERLAY_REQUIRED:
+            target = (wine_lib / rel[len("wine/"):]) if rel.startswith("wine/") else (app / "Contents/Resources" / rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((overlay / rel).read_bytes())
+        return wine_lib
+
+    def testBuiltinMarkedTranslationLayerIsRejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            overlay = self.make_overlay(root)
+            dll = overlay / "CompatLayers/dxmt/x64/d3d11.dll"
+            dll.write_bytes(b"MZ" + bytes(0x3e) + r.WINE_BUILTIN_MARKER + b"payload")
+            manifest = json.loads((overlay / r.OVERLAY_MANIFEST).read_text())
+            manifest["files"]["CompatLayers/dxmt/x64/d3d11.dll"] = r.sha(dll)
+            (overlay / r.OVERLAY_MANIFEST).write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(ValueError, "builtin"):
+                r.overlay_record(overlay)
+            # Wine's own lib dir keeps builtin DLLs such as winemetal.dll.
+            builtin = overlay / "wine/lib/wine/x86_64-windows/winemetal.dll"
+            self.assertFalse(r.has_wine_builtin_marker(builtin))
+            builtin.write_bytes(b"MZ" + bytes(0x3e) + r.WINE_BUILTIN_MARKER)
+            self.assertTrue(r.has_wine_builtin_marker(builtin))
+
+    def testRuntimeOverlayIsRecordedAndCheckedInsideApp(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            overlay = self.make_overlay(root)
+            app = root / "Shiori.app"
+            wine_lib = self.install_overlay(overlay, app)
+            xquartz = root / "XQuartz.pkg"; xquartz.write_bytes(b"pkg")
+            inputs = root / "build-inputs.json"
+            r.record_inputs(inputs, "", xquartz, "", overlay)
+            recorded = json.loads(inputs.read_text())["runtime_overlay"]
+            self.assertIn("wine/lib/wine/x86_64-windows/winegstreamer.dll", recorded["files"])
+            r.verify_inputs(inputs, app)
+
+            # Signing rewrites Mach-O files such as winemetal.so; that must not fail verification.
+            so = wine_lib / "lib/wine/x86_64-unix/winemetal.so"
+            so.write_bytes(self.MACHO + b"signed")
+            r.verify_inputs(inputs, app)
+
+            # An unpatched winegstreamer.dll in the App is rejected.
+            dll = wine_lib / "lib/wine/x86_64-windows/winegstreamer.dll"
+            dll.write_bytes(self.PE + b"original")
+            with self.assertRaises(ValueError):
+                r.verify_inputs(inputs, app)
+
+            # A missing CompatLayers DLL is rejected.
+            self.install_overlay(overlay, app)
+            r.verify_inputs(inputs, app)
+            (app / "Contents/Resources/CompatLayers/dxvk/x64/d3d11.dll").unlink()
+            with self.assertRaises(ValueError):
+                r.verify_inputs(inputs, app)
+
+    def testRuntimeOverlayChangesAndMissingRecordAreRejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            overlay = self.make_overlay(root)
+            app = root / "Shiori.app"
+            self.install_overlay(overlay, app)
+            inputs = root / "build-inputs.json"
+            r.record_inputs(inputs, "", "", "", overlay)
+            (overlay / "CompatLayers/dxmt/x64/dxgi.dll").write_bytes(self.PE + b"tampered")
+            with self.assertRaises(ValueError):
+                r.verify_inputs(inputs)
+            with self.assertRaises(ValueError):
+                r.record_inputs(inputs, "", "", "", overlay)
+            r.record_inputs(inputs, "", "", "")
+            with self.assertRaises(ValueError):
+                r.verify_inputs(inputs, app)
+
+    def testSignAppSignsOverlaySharedObjects(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app = Path(temporary) / "Shiori.app"
+            so = app / "Contents/Resources/EmbeddedWine/Wine Stable.app/Contents/Resources/wine/lib/wine/x86_64-unix/winemetal.so"
+            so.parent.mkdir(parents=True)
+            so.write_bytes(self.MACHO)
+            dll = app / "Contents/Resources/CompatLayers/dxmt/x64/d3d11.dll"
+            dll.parent.mkdir(parents=True)
+            dll.write_bytes(self.PE)
+            signed = []
+            with patch.object(r, "run", side_effect=lambda args, **kwargs: signed.append(Path(args[-1]))):
+                r.sign_app(app, "-")
+            self.assertIn(so.resolve(), signed)
+            self.assertNotIn(dll.resolve(), signed)
+
 
 if __name__ == "__main__": unittest.main()

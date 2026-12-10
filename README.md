@@ -43,6 +43,8 @@ Shiori 不提供游戏本体、不提供破解、不提供 ROM、不提供 `prod
 
 从 [GitHub Releases](https://github.com/jojocys/Shiori/releases/latest) 下载 `Shiori-<版本>.dmg`，打开后把 `Shiori.app` 拖到 `Applications`。App 在系统里会显示为 `栞 Shiori`。
 
+支持四语界面的版本在全新安装时默认使用 English。点击窗口标题栏的地球图标，可切换简体中文、繁體中文、日本語和 English。选择会立即应用并保存在本机。下文使用简体中文界面标签。
+
 首次打开如果 macOS 提示“无法打开，因为无法验证开发者”，可以：
 
 - 右键点击 `Shiori.app`，选择“打开”
@@ -251,7 +253,7 @@ Shiori 使用 Sparkle 2 完成应用内检查、下载、签名验证、替换�
 - GitHub Releases 托管版本化 `Shiori-<版本>.dmg` 及对应 `.sha256.txt`；本阶段不发布 ZIP 或 delta 更新。
 - 更新包使用 Sparkle Ed25519 签名；私钥只保存在维护者钥匙串或 CI Secret，仓库仅保存公钥。
 - 首次安装仍使用 DMG；安装过带 Sparkle 的版本后，可从 App 菜单或标题栏的下载图标检查更新。
-- 标题栏的语言菜单可在简体中文和 English 之间实时切换，并保存用户选择。
+- 更新到四语版本后，Shiori 会保留原有的界面语言选择。若从未选择语言，且本机保留了旧版的 Shiori 数据目录，首次打开会沿用简体中文。语言资源缺失时优先使用英语。
 
 发布新版本时，使用 `release.py` 的分阶段入口。`prepare` 只在本地构建并生成隔离 staging；`publish` 才会创建/更新 GitHub Release、上传并匿名验证资产，并把验证后的 feed 写入本地 `docs/appcast.xml`。`publish` 不会自动提交、推送或部署 Pages。
 

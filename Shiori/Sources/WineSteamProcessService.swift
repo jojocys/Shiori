@@ -129,12 +129,21 @@ enum WineSteamProcessService {
     }
 
     private static func mainClientPIDsResult(in prefix: String) -> Set<Int32>? {
+        // Cheap path first: Steam started by Shiori carries WINEPREFIX.
+        if let tagged = ProcessEnvironmentProbe.winePrefixProcesses(prefix: prefix) {
+            let mains = tagged.filter { WineSteamDockReopenPolicy.isSteamMainClientCommandLine($0.value) }.keys
+            if !mains.isEmpty { return Set(mains) }
+        }
         guard let candidates = processIDsResult(matching: "steam\\.exe", openingFilesUnder: prefix),
               let commands = commandLinesResult(for: candidates) else { return nil }
         return Set(candidates.filter { WineSteamDockReopenPolicy.isSteamMainClientCommandLine(commands[$0] ?? "") })
     }
 
     static func clientPIDs(in prefix: String) -> Set<Int32> {
+        if let tagged = ProcessEnvironmentProbe.winePrefixProcesses(prefix: prefix) {
+            let clients = tagged.filter { classify($0.value) == .steamClient }.keys
+            if !clients.isEmpty { return Set(clients) }
+        }
         let candidates = processIDs(matching: "steam\\.exe|steamwebhelper\\.exe|steamservice\\.exe|gameoverlayui\\.exe",
                                     openingFilesUnder: prefix)
         let names: Set<String> = ["steam.exe", "steamwebhelper.exe", "steamservice.exe", "gameoverlayui.exe"]
@@ -168,15 +177,88 @@ enum WineSteamProcessService {
         return processIDs(openFilesOutput: result.output, candidates: candidates, prefix: executable)
     }
 
+    /// Without a Steam main client, the Prefix shell and any Steam helpers
+    /// (web helpers orphaned by a crashed or shut-down client) are leftovers.
+    static let staleShellPattern = "wineserver|winedevice|wineboot\\.exe|services\\.exe|plugplay\\.exe|svchost\\.exe|explorer\\.exe|rpcss\\.exe|steamwebhelper\\.exe|steamservice\\.exe|gameoverlayui\\.exe|steamerrorreporter\\.exe"
+
     static func clearStaleShell(in prefix: String) -> Int {
         guard let clients = mainClientPIDsResult(in: prefix), clients.isEmpty,
-              let planned = processIDsResult(matching: "wineserver|winedevice|wineboot\\.exe|services\\.exe|plugplay\\.exe|svchost\\.exe|explorer\\.exe|rpcss\\.exe", openingFilesUnder: prefix),
+              let planned = processIDsResult(matching: staleShellPattern, openingFilesUnder: prefix),
               !planned.isEmpty else { return 0 }
         let termHits = StopOperations.live.signal(planned, SIGTERM)
         Thread.sleep(forTimeInterval: 0.2)
-        guard let current = processIDsResult(matching: "wineserver|winedevice|wineboot\\.exe|services\\.exe|plugplay\\.exe|svchost\\.exe|explorer\\.exe|rpcss\\.exe", openingFilesUnder: prefix) else { return termHits }
+        guard let current = processIDsResult(matching: staleShellPattern, openingFilesUnder: prefix) else { return termHits }
         let remaining = current.intersection(planned)
         return termHits + StopOperations.live.signal(remaining, SIGKILL)
+    }
+
+    // MARK: Session observation (auto-quit after a game)
+
+    enum ProcessRole: Equatable, Sendable {
+        case steamClient
+        case runtimeService
+        case other
+    }
+
+    static let steamClientExecutables: Set<String> = Set(WineSteamCompatibility.steamClientExecutables)
+        .union(["steamerrorreporter.exe"])
+    static let runtimeServiceExecutables: Set<String> = [
+        "services.exe", "winedevice.exe", "wineboot.exe", "explorer.exe", "plugplay.exe", "svchost.exe",
+        "rpcss.exe", "conhost.exe", "start.exe", "winemenubuilder.exe", "tabtip.exe"
+    ]
+
+    /// Anything that is neither the Steam client nor Wine's own services
+    /// counts as a game, so an unknown helper keeps Steam alive (the safe side).
+    /// wineserver and loaders without an `.exe` are infrastructure.
+    static func classify(_ commandLine: String) -> ProcessRole {
+        let name = executableName(commandLine)
+        if steamClientExecutables.contains(name) { return .steamClient }
+        if name.isEmpty || runtimeServiceExecutables.contains(name) { return .runtimeService }
+        return .other
+    }
+
+    /// Cheap (no child processes): suitable for a periodic monitor.
+    static func sessionObservation(in prefix: String) -> WineSteamAutoQuitPolicy.Observation {
+        guard let tagged = ProcessEnvironmentProbe.winePrefixProcesses(prefix: prefix) else { return .unknown }
+        let roles = tagged.values.map(classify)
+        if roles.contains(.other) { return .gameRunning }
+        if tagged.values.contains(where: WineSteamDockReopenPolicy.isSteamMainClientCommandLine) { return .idle }
+        // No tagged main client: confirm with the open-file probe, which
+        // also finds a client started without WINEPREFIX.
+        guard let mains = mainClientPIDsResult(in: prefix) else { return .unknown }
+        return mains.isEmpty ? .clientGone : .unknown
+    }
+
+    /// Final check before asking Steam to quit: every process with files open
+    /// in the Prefix (WINEPREFIX or not) must be Steam or Wine infrastructure.
+    /// nil when the probe fails.
+    static func nonClientProcessesResult(in prefix: String) -> Set<Int32>? {
+        guard let pids = processIDsResult(matching: "wine|\\.exe", openingFilesUnder: prefix),
+              let commands = commandLinesResult(for: pids) else { return nil }
+        return Set(pids.filter { pid in commands[pid].map { classify($0) == .other } ?? false })
+    }
+
+    /// Ask the running client to quit on its own (`steam.exe -shutdown`), so it
+    /// can finish cloud-save sync. The helper process exits right after
+    /// handing the request over; nothing here waits or kills.
+    @discardableResult
+    static func requestGracefulShutdown(context: WineSteamEntryContext, wineBinary: String) -> Bool {
+        guard !wineBinary.isEmpty, FileManager.default.isExecutableFile(atPath: wineBinary) else { return false }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: wineBinary)
+        process.arguments = [context.steamExePath, WineSteamAutoQuitPolicy.shutdownArgument]
+        process.currentDirectoryURL = URL(fileURLWithPath: context.steamExePath).deletingLastPathComponent()
+        var env = ProcessInfo.processInfo.environment
+        env["WINEPREFIX"] = context.prefixPath
+        env["WINEDEBUG"] = "-all"
+        env["MVK_CONFIG_LOG_LEVEL"] = "0"
+        env.removeValue(forKey: "WINEDLLOVERRIDES")
+        process.environment = env
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        return true
     }
 
     static func stop(contexts: [WineSteamEntryContext], wineBinary: String,

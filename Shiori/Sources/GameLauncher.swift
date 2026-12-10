@@ -13,15 +13,15 @@ enum GameLauncherError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .gameNotConfigured: return "请先在 P1 选择游戏文件夹并确认主程序。"
-        case .gameFolderMissing: return "游戏目录不存在。"
-        case .exeMissing: return "主程序 EXE 不存在。"
-        case .prefixCreateFailed: return "无法创建 Wine Prefix 文件夹。"
-        case .wineNotFound: return "未找到 Wine。请使用内置 Wine 版本的 App，或手动指定 Wine。"
-        case .logCreateFailed: return "无法创建日志文件。"
-        case .romMissing: return "Switch ROM 不存在，请在配置中重新选择 ROM。"
-        case .emulatorMissing: return "未找到 Switch 模拟器，请在配置中指定模拟器 App。"
-        case .switchLaunchFailed: return "启动 Switch 模拟器失败。"
+        case .gameNotConfigured: return AppLanguage.text("请先在 P1 选择游戏文件夹并确认主程序。")
+        case .gameFolderMissing: return AppLanguage.text("游戏目录不存在。")
+        case .exeMissing: return AppLanguage.text("主程序 EXE 不存在。")
+        case .prefixCreateFailed: return AppLanguage.text("无法创建 Wine Prefix 文件夹。")
+        case .wineNotFound: return AppLanguage.text("未找到 Wine。请使用内置 Wine 版本的 App，或手动指定 Wine。")
+        case .logCreateFailed: return AppLanguage.text("无法创建日志文件。")
+        case .romMissing: return AppLanguage.text("Switch ROM 不存在，请在配置中重新选择 ROM。")
+        case .emulatorMissing: return AppLanguage.text("未找到 Switch 模拟器，请在配置中指定模拟器 App。")
+        case .switchLaunchFailed: return AppLanguage.text("启动 Switch 模拟器失败。")
         }
     }
 }

@@ -10,7 +10,7 @@ enum UpdateSafetyError: LocalizedError {
     case probeFailed(String)
     var errorDescription: String? {
         switch self {
-        case .probeFailed(let reason): return "暂时无法确认游戏是否已退出，请稍后重试。\(reason)"
+        case .probeFailed(let reason): return AppLanguage.text("暂时无法确认游戏是否已退出，请稍后重试。{1}", "\(reason)")
         }
     }
 }
@@ -36,13 +36,13 @@ enum UpdateActivityProbe {
 
     static func parse(_ output: String, roots: [String], excluding ownPID: Int32) -> [UpdateActivity] {
         var pid: Int32?
-        var name = "运行中的游戏"
+        var name = AppLanguage.text("运行中的游戏")
         var matches: [Int32: UpdateActivity] = [:]
         for line in output.split(separator: "\n") {
             guard let field = line.first else { continue }
             let value = String(line.dropFirst())
             switch field {
-            case "p": pid = Int32(value); name = "运行中的游戏"
+            case "p": pid = Int32(value); name = AppLanguage.text("运行中的游戏")
             case "c": name = value
             case "n":
                 guard let pid, pid != ownPID else { continue }
@@ -78,11 +78,11 @@ enum UpdateActivityProbe {
             // Only our bounded, read-only scanner is stopped on timeout.
             kill(scanner.processIdentifier, SIGKILL)
             scanner.waitUntilExit()
-            throw UpdateSafetyError.probeFailed("进程检测超时。")
+            throw UpdateSafetyError.probeFailed(AppLanguage.text("进程检测超时。"))
         }
         let diagnostics = try String(contentsOf: errorURL, encoding: .utf8)
         guard scanner.terminationStatus == 0, diagnostics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw UpdateSafetyError.probeFailed("进程检测未完整完成。")
+            throw UpdateSafetyError.probeFailed(AppLanguage.text("进程检测未完整完成。"))
         }
         return parse(try String(contentsOf: outputURL, encoding: .utf8), roots: roots, excluding: getpid())
     }
@@ -113,11 +113,11 @@ final class UpdateInstallationGate: ObservableObject {
             URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
         }
         do {
-            guard !paths.isEmpty else { throw UpdateSafetyError.probeFailed("更新配置尚未就绪。") }
+            guard !paths.isEmpty else { throw UpdateSafetyError.probeFailed(AppLanguage.text("更新配置尚未就绪。")) }
             let activities = try await probe(paths)
             guard !Task.isCancelled else { return false }
             if !activities.isEmpty {
-                reportProblem("更新已暂缓", "请先保存并退出相关游戏或 Wine Steam，再点击 Shiori 主窗口的“重启以更新”，或从菜单选择“检查更新…”继续。\n" +
+                reportProblem(AppLanguage.text("更新已暂缓"), AppLanguage.text("请先保存并退出相关游戏或 Wine Steam，再点击 Shiori 主窗口的“重启以更新”，或从菜单选择“检查更新…”继续。\n") +
                     activities.map { "\($0.name)（PID \($0.pid)）" }.joined(separator: "\n"))
                 return false
             }
@@ -125,7 +125,7 @@ final class UpdateInstallationGate: ObservableObject {
             return true
         } catch {
             guard !Task.isCancelled else { return false }
-            reportProblem("暂时无法安装更新", error.localizedDescription + "\n问题解决后，请点击 Shiori 主窗口的“重启以更新”，或从菜单选择“检查更新…”重试。")
+            reportProblem(AppLanguage.text("暂时无法安装更新"), error.localizedDescription + AppLanguage.text("\n问题解决后，请点击 Shiori 主窗口的“重启以更新”，或从菜单选择“检查更新…”重试。"))
             return false
         }
     }
@@ -134,7 +134,7 @@ final class UpdateInstallationGate: ObservableObject {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
-        alert.addButton(withTitle: "好")
+        alert.addButton(withTitle: AppLanguage.text("好"))
         alert.runModal()
     }
 }
@@ -148,10 +148,10 @@ final class ShioriApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         guard SwitchDockIntegration.runningApplication != nil else { return nil }
         let menu = NSMenu()
-        let game = NSMenuItem(title: "返回 Switch 游戏", action: #selector(showSwitchGame), keyEquivalent: "")
+        let game = NSMenuItem(title: AppLanguage.text("返回 Switch 游戏"), action: #selector(showSwitchGame), keyEquivalent: "")
         game.target = self
         menu.addItem(game)
-        let library = NSMenuItem(title: "显示 Shiori 游戏库", action: #selector(showGameLibrary), keyEquivalent: "")
+        let library = NSMenuItem(title: AppLanguage.text("显示 Shiori 游戏库"), action: #selector(showGameLibrary), keyEquivalent: "")
         library.target = self
         menu.addItem(library)
         return menu

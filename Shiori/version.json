@@ -1,6 +1,6 @@
 {
-  "build": 12,
-  "version": "0.2.6",
-  "notes": "修复 Windows 应用重复启动，以及修改配置名称后自动封面或图标失效的问题，保留现有配置、图标和存档。",
+  "build": 13,
+  "version": "0.3.0",
+  "notes": "新增四语界面，改善 Wine Steam 兼容性、后台扫描及退出流程。 / Added four-language UI and improved Wine Steam compatibility, background scanning, and shutdown.",
   "url": "https://github.com/jojocys/Shiori/releases/latest"
 }

@@ -28,7 +28,7 @@ struct GameLaunchResult {
 
 enum IndependentGameProbeError: LocalizedError {
     case unavailable
-    var errorDescription: String? { "暂时无法确认应用是否已在运行，请稍后重试。" }
+    var errorDescription: String? { AppLanguage.text("暂时无法确认应用是否已在运行，请稍后重试。") }
 }
 
 enum IndependentGameProcessProbe {
@@ -61,16 +61,6 @@ enum IndependentGameProcessProbe {
         return !existing.isEmpty
     }
 
-    private static func arguments(of pid: Int32) -> Data? {
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size >= 4, size <= 2_097_152 else { return nil }
-        var bytes = [UInt8](repeating: 0, count: size)
-        let result = bytes.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &size, nil, 0) }
-        guard result == 0 else { return nil }
-        return Data(bytes.prefix(size))
-    }
-
     static func environmentValue(in data: Data, key: String) -> String? {
         decodedArguments(data)?.environment.first(where: { $0.hasPrefix(key + "=") })
             .map { String($0.dropFirst(key.utf8.count + 1)) }
@@ -90,31 +80,11 @@ enum IndependentGameProcessProbe {
         return arguments.first.map { services.contains(URL(fileURLWithPath: $0).lastPathComponent) } ?? false
     }
 
+    private static func arguments(of pid: Int32) -> Data? {
+        ProcessEnvironmentProbe.rawArguments(of: pid)
+    }
+
     private static func decodedArguments(_ data: Data) -> (arguments: [String], environment: [String])? {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 4 else { return nil }
-        let argc = bytes.prefix(4).enumerated().reduce(UInt32(0)) { $0 | UInt32($1.element) << ($1.offset * 8) }
-        guard argc > 0, argc <= 65_536 else { return nil }
-        var offset = 4
-        func skipString() -> Bool {
-            guard offset < bytes.count, let end = bytes[offset...].firstIndex(of: 0) else { return false }
-            offset = end + 1
-            return true
-        }
-        guard skipString() else { return nil } // executable path
-        while offset < bytes.count, bytes[offset] == 0 { offset += 1 }
-        var arguments: [String] = []
-        for _ in 0..<argc {
-            let start = offset
-            guard skipString() else { return nil }
-            arguments.append(String(decoding: bytes[start..<(offset - 1)], as: UTF8.self))
-        }
-        var environment: [String] = []
-        while offset < bytes.count, bytes[offset] != 0 {
-            let start = offset
-            guard skipString() else { return nil }
-            environment.append(String(decoding: bytes[start..<(offset - 1)], as: UTF8.self))
-        }
-        return (arguments, environment)
+        ProcessEnvironmentProbe.decode(data).map { ($0.arguments, $0.environment) }
     }
 }

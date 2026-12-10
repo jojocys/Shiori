@@ -904,7 +904,6 @@ struct GameCoverPreview: View {
 
     @State private var image: NSImage?
     @State private var isLoading = true
-    @Environment(\.locale) private var locale
 
     private var signature: String { GameArtworkIdentity.revision(for: game) }
 
@@ -938,7 +937,7 @@ struct GameCoverPreview: View {
                 VStack(spacing: 14) {
                     Image(systemName: game.platform == .switchEmu ? "gamecontroller.fill" : "puzzlepiece.fill")
                         .font(.system(size: 72, weight: .semibold))
-                    Text(locale.identifier.hasPrefix("en") ? "No cover available" : "暂无封面")
+                    Text("暂无封面")
                         .font(.callout)
                 }
                 .foregroundStyle(.white.opacity(0.8))
