@@ -9,10 +9,16 @@ struct ShioriApp: App {
     private static let alignedWindowTitle = "\u{2003}\u{2002}\u{2004}\(AppInfo.name)"
 
     @NSApplicationDelegateAdaptor(ShioriApplicationDelegate.self) private var appDelegate
+    @AppStorage(AppLanguage.preferenceKey) private var languageRaw = AppLanguage.defaultLanguage.rawValue
     @StateObject private var store = AppStore()
     @StateObject private var updater = ShioriUpdater()
 
+    init() {
+        AppStore.initializeInterfaceLanguage()
+    }
+
     var body: some Scene {
+        let language = AppLanguage(rawValue: languageRaw) ?? .defaultLanguage
         WindowGroup(Self.alignedWindowTitle) {
             RootView(store: store, updater: updater)
                 .onAppear { store.configureUpdateSafety() }
@@ -28,12 +34,12 @@ struct ShioriApp: App {
         .windowToolbarStyle(.unifiedCompact)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("添加游戏文件夹") {
+                Button(language.localized("添加游戏文件夹")) {
                     store.chooseAndScanGameFolder()
                 }
                 .keyboardShortcut("o", modifiers: [.command])
 
-                Button("开始游戏") {
+                Button(language.localized("开始游戏")) {
                     store.startGame()
                 }
                 .keyboardShortcut(.return, modifiers: [.command])
@@ -41,11 +47,16 @@ struct ShioriApp: App {
             }
 
             CommandGroup(after: .appInfo) {
-                Button("检查更新…") {
+                Button(language.localized("检查更新…")) {
                     updater.checkForUpdates()
                 }
                 .disabled(!(updater.canCheckForUpdates || updater.toolbarState.isDownloaded))
             }
+        }
+
+        Settings {
+            SettingsView(store: store)
+                .frame(minWidth: 640, minHeight: 560)
         }
     }
 }

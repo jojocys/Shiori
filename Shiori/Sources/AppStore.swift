@@ -4,12 +4,33 @@ import SwiftUI
 
 @MainActor
 final class AppStore: ObservableObject {
+    private static var testingDataDirectory: URL? {
+        guard Bundle.main.bundleIdentifier == "com.jojocys.shiori.update-test",
+              let path = Bundle.main.object(forInfoDictionaryKey: "ShioriTestingDataDirectory") as? String
+        else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
     private static func storageHome() -> URL {
-        if Bundle.main.bundleIdentifier == "com.jojocys.shiori.update-test",
-           let path = Bundle.main.object(forInfoDictionaryKey: "ShioriTestingDataDirectory") as? String {
-            return URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("isolated-home")
+        if let testDirectory = testingDataDirectory {
+            return testDirectory.deletingLastPathComponent().appendingPathComponent("isolated-home")
         }
         return FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    private static func dataDirectory(in home: URL) -> URL {
+        home.appendingPathComponent(".shiori", isDirectory: true)
+    }
+
+    private static func legacyDataDirectory(in home: URL) -> URL {
+        home.appendingPathComponent(".vnlauncher", isDirectory: true)
+    }
+
+    static func initializeInterfaceLanguage() {
+        let home = storageHome()
+        let priorDirectories = testingDataDirectory.map { [$0] }
+            ?? [dataDirectory(in: home), legacyDataDirectory(in: home)]
+        AppLanguage.initializePreference(in: .standard, priorDataDirectories: priorDirectories)
     }
     private static let steamInstallerURL = URL(string: "https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe")!
     /// Steam 关窗后会保持后台运行，Wine 的 Dock reopen 只能恢复已有的最小化窗口。
@@ -17,21 +38,41 @@ final class AppStore: ObservableObject {
 
     @Published var games: [GameEntry] = []
     @Published var selectedGameID: UUID?
-    @Published var statusMessage: String = "欢迎使用：先在 P1 选择游戏文件夹。"
+    @Published private(set) var status = AppMessage("欢迎使用：先在 P1 选择游戏文件夹。")
+    var statusMessage: String { status.localized(in: .current) }
     @Published var lastLogPath: String = ""
 
     @Published var scanResult: ScanResult?
     @Published var runtimeReport = RuntimeCheckReport(items: [], resolvedWineBinaryPath: "", detectedWineAppPath: "", rosettaInstalled: false, xquartzInstalled: false, gatekeeperBlocked: false)
     @Published var isDownloadingInstaller = false
-    @Published var downloadStatusText: String = ""
+    @Published private(set) var downloadStatus = AppMessage("")
     @Published var isManagingFontCompatibility = false
-    @Published var fontCompatibilityStatusText = "尚未检测当前 Prefix 的中日文字体兼容状态。"
+    @Published var fontCompatibilityStatusText = AppLanguage.text("尚未检测当前 Prefix 的中日文字体兼容状态。")
     @Published var macSteamGames: [SteamLibraryGame] = []
     @Published var wineSteamGames: [SteamLibraryGame] = []
     @Published var wineSteamInstallStatuses: [String: SteamInstallStatus] = [:]
     // 已确认检测到游戏进程的 Wine Steam AppID，保留为本地启动历史。
     @Published var launchedWineSteamAppIDs: Set<String> = []
     @Published var launchingWineSteamAppIDs: Set<String> = []
+    // Wine Steam 兼容层：设置修改后立即保存，下次启动 Steam 前自动应用。
+    @Published var wineSteamCompat = WineSteamCompatSettings() {
+        didSet { if !isLoadingConfiguration, oldValue != wineSteamCompat { save() } }
+    }
+    @Published var hasSeenWineSteamCompatNotice = false {
+        didSet { if !isLoadingConfiguration, oldValue != hasSeenWineSteamCompatNotice { save() } }
+    }
+    /// Quit a Wine Steam client that Shiori started only to run a game once
+    /// that game (and any other game in the Prefix) has exited.
+    @Published var autoQuitWineSteamAfterGame = true {
+        didSet {
+            guard !isLoadingConfiguration, oldValue != autoQuitWineSteamAfterGame else { return }
+            if !autoQuitWineSteamAfterGame { cancelWineSteamAutoQuitMonitors() }
+            save()
+        }
+    }
+    @Published var isManagingWineSteamCompat = false
+    @Published var wineSteamCompatStatusText = AppLanguage.text("尚未检查 Wine Steam 兼容层。")
+    @Published private(set) var wineSteamCompatRecord: WineSteamCompatRecord?
     @Published var isWineSteamRunning = false
     @Published var isSteamPrefillImporting = false
     @Published private(set) var isSteamLibraryBusy = false
@@ -55,6 +96,9 @@ final class AppStore: ObservableObject {
     }
     private var wineSteamDockActivationTask: Task<Void, Never>?
     private var lastWineSteamWindowReopenRequestAt: Date?
+    private var lastSteamRefreshRequestAt: Date?
+    /// Prefix path → monitor that quits Steam after its games exit.
+    private var wineSteamAutoQuitTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     @Published private(set) var startingIndependentGames: Set<IndependentGameIdentity> = []
     private var independentGameProcesses: [IndependentGameIdentity: Process] = [:]
     var independentGameProbe: @Sendable (IndependentGameIdentity) async throws -> Bool = { identity in
@@ -79,18 +123,16 @@ final class AppStore: ObservableObject {
         let home = homeDirectory ?? Self.storageHome()
         self.homeDirectory = home
         self.updateGate = updateInstallationGate ?? .shared
-        let legacyAppDataDir = home.appendingPathComponent(".vnlauncher", isDirectory: true)
-        let testDataPath = Bundle.main.bundleIdentifier == "com.jojocys.shiori.update-test"
-            ? Bundle.main.object(forInfoDictionaryKey: "ShioriTestingDataDirectory") as? String : nil
-        appDataDir = appDataDirectory
-            ?? testDataPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? home.appendingPathComponent(".shiori", isDirectory: true)
+        let testDataDirectory = Self.testingDataDirectory
+        appDataDir = appDataDirectory ?? testDataDirectory ?? Self.dataDirectory(in: home)
         logsDir = appDataDir.appendingPathComponent("logs", isDirectory: true)
         prefixesDir = appDataDir.appendingPathComponent("prefixes", isDirectory: true)
         iconsDir = appDataDir.appendingPathComponent("icons", isDirectory: true)
         storeURL = appDataDir.appendingPathComponent("games.json")
         storeBackupURL = appDataDir.appendingPathComponent("games.backup.json")
-        if appDataDirectory == nil, testDataPath == nil { migrateLegacyDataIfNeeded(from: legacyAppDataDir) }
+        if appDataDirectory == nil, testDataDirectory == nil {
+            migrateLegacyDataIfNeeded(from: Self.legacyDataDirectory(in: home))
+        }
         ensureDirs()
         load()
         if initializeRuntime {
@@ -112,18 +154,18 @@ final class AppStore: ObservableObject {
 
     var selectedGameWineDriveStatus: String {
         guard let game = selectedGame, game.platform == .windows else { return "" }
-        guard !game.gameFolderPath.isEmpty, !game.prefixDir.isEmpty else { return "尚未配置 Wine C 盘路径" }
+        guard !game.gameFolderPath.isEmpty, !game.prefixDir.isEmpty else { return AppLanguage.text("尚未配置 Wine C 盘路径") }
 
         let folderURL = URL(fileURLWithPath: game.gameFolderPath, isDirectory: true)
         let driveCURL = URL(fileURLWithPath: game.prefixDir, isDirectory: true)
             .appendingPathComponent("drive_c", isDirectory: true)
         guard isURL(folderURL, inside: driveCURL) else {
-            return "当前从 macOS 路径运行"
+            return AppLanguage.text("当前从 macOS 路径运行")
         }
         if pathHasSymbolicLinkComponent(folderURL, stoppingAt: driveCURL) {
-            return "位于 Wine C 盘路径，但包含符号链接"
+            return AppLanguage.text("位于 Wine C 盘路径，但包含符号链接")
         }
-        return "已在 Wine C 盘真实目录"
+        return AppLanguage.text("已在 Wine C 盘真实目录")
     }
 
     var canCopySelectedGameToWineDrive: Bool {
@@ -184,11 +226,14 @@ final class AppStore: ObservableObject {
             preferredKeysPath = file.preferredKeysPath ?? ""
             preferredFirmwarePath = file.preferredFirmwarePath ?? ""
             launchedWineSteamAppIDs = Set(file.launchedWineSteamAppIDs ?? [])
+            wineSteamCompat = file.wineSteamCompat ?? WineSteamCompatSettings()
+            hasSeenWineSteamCompatNotice = file.hasSeenWineSteamCompatNotice ?? false
+            autoQuitWineSteamAfterGame = file.autoQuitWineSteamAfterGame ?? true
             repairLegacyPlatformMetadata()
             refreshSelectedScanResult(repairLegacyPlatform: true)
             refreshSelectedFontCompatibilityStatus()
             if recoveredFromBackup {
-                statusMessage = "主配置文件不可用，已从本地备份恢复。"
+                status = AppMessage("主配置文件不可用，已从本地备份恢复。")
                 try saveForUpdate()
             } else if !fm.fileExists(atPath: storeBackupURL.path)
                         || (try? decodeStoreFile(at: storeBackupURL)) == nil {
@@ -197,13 +242,13 @@ final class AppStore: ObservableObject {
                 try Data(contentsOf: storeURL).write(to: storeBackupURL, options: .atomic)
             }
         } catch {
-            statusMessage = "读取配置失败：\(error.localizedDescription)"
+            status = AppMessage("读取配置失败：{1}", "\(error.localizedDescription)")
         }
     }
 
     func save() {
         do { try saveForUpdate() }
-        catch { statusMessage = "保存配置失败：\(error.localizedDescription)" }
+        catch { status = AppMessage("保存配置失败：{1}", "\(error.localizedDescription)") }
     }
 
     private func saveForUpdate() throws {
@@ -215,7 +260,10 @@ final class AppStore: ObservableObject {
             preferredWineAppPath: preferredWineAppPath,
             preferredKeysPath: preferredKeysPath,
             preferredFirmwarePath: preferredFirmwarePath,
-            launchedWineSteamAppIDs: Array(launchedWineSteamAppIDs)
+            launchedWineSteamAppIDs: Array(launchedWineSteamAppIDs),
+            wineSteamCompat: wineSteamCompat,
+            hasSeenWineSteamCompatNotice: hasSeenWineSteamCompatNotice,
+            autoQuitWineSteamAfterGame: autoQuitWineSteamAfterGame
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -245,9 +293,9 @@ final class AppStore: ObservableObject {
                 self.resolveWineSteamCleanupContexts().map(\.prefixPath)
         }
         updateGate.saveBeforeExit = { [weak self] in
-            guard let self else { throw UpdateSafetyError.probeFailed("配置尚未就绪。") }
+            guard let self else { throw UpdateSafetyError.probeFailed(AppLanguage.text("配置尚未就绪。")) }
             guard !self.isManagingFontCompatibility, !self.isSteamLibraryBusy else {
-                throw UpdateSafetyError.probeFailed("请等待运行环境配置或游戏导入完成。")
+                throw UpdateSafetyError.probeFailed(AppLanguage.text("请等待运行环境配置或游戏导入完成。"))
             }
             try self.saveForUpdate()
         }
@@ -255,11 +303,11 @@ final class AppStore: ObservableObject {
 
     private func permitRuntimeLaunch() -> Bool {
         guard !updateGate.blocksLaunch else {
-            statusMessage = "更新已准备安装，请先完成更新并重启 Shiori，再启动游戏或运行环境。"
+            status = AppMessage("更新已准备安装，请先完成更新并重启 Shiori，再启动游戏或运行环境。")
             return false
         }
         guard !isManagingFontCompatibility else {
-            statusMessage = "请等待当前字体配置完成，再启动或更改运行环境。"
+            status = AppMessage("请等待当前字体配置完成，再启动或更改运行环境。")
             return false
         }
         return true
@@ -267,7 +315,7 @@ final class AppStore: ObservableObject {
 
     private func permitIndependentRuntimeLaunch() -> Bool {
         guard !isSteamLibraryBusy else {
-            statusMessage = "请等待当前 Steam 操作完成，再启动游戏或更改运行环境。"
+            status = AppMessage("请等待当前 Steam 操作完成，再启动游戏或更改运行环境。")
             return false
         }
         return permitRuntimeLaunch()
@@ -280,15 +328,15 @@ final class AppStore: ObservableObject {
         )
         runtimeReport = report
         if userInitiated {
-            let summary: String
+            let summary: AppMessage
             if report.resolvedWineBinaryPath.isEmpty {
-                summary = "未检测到 Wine"
+                summary = AppMessage("未检测到 Wine")
             } else {
-                summary = "已重新检测运行环境"
+                summary = AppMessage("已重新检测运行环境")
             }
-            statusMessage = summary
-            if !downloadStatusText.isEmpty {
-                downloadStatusText = ""
+            status = summary
+            if !downloadStatus.isEmpty {
+                downloadStatus = AppMessage("")
             }
         }
     }
@@ -306,7 +354,7 @@ final class AppStore: ObservableObject {
         games.insert(entry, at: 0)
         selectedGameID = entry.id
         scanResult = nil
-        statusMessage = "已创建空白配置"
+        status = AppMessage("已创建空白配置")
         save()
     }
 
@@ -315,7 +363,7 @@ final class AppStore: ObservableObject {
         let removed = games.remove(at: idx)
         removeStoredIconFiles(for: removed.id)
         selectedGameID = games.first?.id
-        statusMessage = "已删除配置：\(removed.name)"
+        status = AppMessage("已删除配置：{1}", "\(removed.name)")
         refreshSelectedScanResult(repairLegacyPlatform: true)
         save()
     }
@@ -328,7 +376,7 @@ final class AppStore: ObservableObject {
 
     func rescanCurrentFolder() {
         guard let path = selectedGame?.gameFolderPath, !path.isEmpty else {
-            statusMessage = "请先选择游戏文件夹"
+            status = AppMessage("请先选择游戏文件夹")
             return
         }
         applyScanResult(GameScanner.scanGameFolder(URL(fileURLWithPath: path)), persistAsCurrent: true)
@@ -346,7 +394,7 @@ final class AppStore: ObservableObject {
             }
             if game.prefixDir.isEmpty { game.prefixDir = defaultPrefixDir(for: game.name) }
         }
-        statusMessage = "已手动选择 EXE：\(exe.lastPathComponent)"
+        status = AppMessage("已手动选择 EXE：{1}", "\(exe.lastPathComponent)")
         if let folder = selectedGame?.gameFolderPath, !folder.isEmpty {
             scanResult = GameScanner.scanGameFolder(URL(fileURLWithPath: folder))
         }
@@ -356,32 +404,32 @@ final class AppStore: ObservableObject {
         let start = selectedGame?.prefixDir
         guard let folder = PlatformPickers.chooseFolder(startingAt: start, prompt: "选择 Prefix", message: "建议为每个游戏使用独立 Prefix 文件夹") else { return }
         updateSelected { $0.prefixDir = folder.path }
-        statusMessage = "已设置 Prefix：\(folder.lastPathComponent)"
+        status = AppMessage("已设置 Prefix：{1}", "\(folder.lastPathComponent)")
         refreshSelectedFontCompatibilityStatus()
     }
 
     func copySelectedGameToWineDrive() {
         guard let idx = selectedIndex else {
-            statusMessage = "请先选择一个游戏配置"
+            status = AppMessage("请先选择一个游戏配置")
             return
         }
         guard games[idx].platform == .windows else {
-            statusMessage = "Switch 游戏不需要复制到 Wine C 盘"
+            status = AppMessage("Switch 游戏不需要复制到 Wine C 盘")
             return
         }
         guard !games[idx].gameFolderPath.isEmpty, !games[idx].exePath.isEmpty else {
-            statusMessage = "请先选择游戏文件夹和 EXE"
+            status = AppMessage("请先选择游戏文件夹和 EXE")
             return
         }
 
         let sourceFolderURL = URL(fileURLWithPath: games[idx].gameFolderPath, isDirectory: true)
         let sourceExeURL = URL(fileURLWithPath: games[idx].exePath)
         guard fm.fileExists(atPath: sourceFolderURL.path) else {
-            statusMessage = "游戏目录不存在，无法复制到 Wine C 盘"
+            status = AppMessage("游戏目录不存在，无法复制到 Wine C 盘")
             return
         }
         guard fm.fileExists(atPath: sourceExeURL.path) else {
-            statusMessage = "主程序 EXE 不存在，无法复制到 Wine C 盘"
+            status = AppMessage("主程序 EXE 不存在，无法复制到 Wine C 盘")
             return
         }
 
@@ -393,7 +441,7 @@ final class AppStore: ObservableObject {
         let driveCURL = prefixURL.appendingPathComponent("drive_c", isDirectory: true)
         if isURL(sourceFolderURL, inside: driveCURL),
            !pathHasSymbolicLinkComponent(sourceFolderURL, stoppingAt: driveCURL) {
-            statusMessage = "当前游戏目录已经在 Wine C 盘真实目录内"
+            status = AppMessage("当前游戏目录已经在 Wine C 盘真实目录内")
             return
         }
 
@@ -401,7 +449,7 @@ final class AppStore: ObservableObject {
         let exeRelativePath = relativePath(of: sourceExeURL, under: sourceFolderURL)
             ?? relativePath(of: sourceExeURL.resolvingSymlinksInPath(), under: resolvedSourceFolderURL)
         guard let exeRelativePath else {
-            statusMessage = "主程序不在游戏目录内，无法安全复制"
+            status = AppMessage("主程序不在游戏目录内，无法安全复制")
             return
         }
 
@@ -426,7 +474,7 @@ final class AppStore: ObservableObject {
                 throw NSError(
                     domain: "ShioriCopyToWineDrive",
                     code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "复制完成，但未能在目标目录找到原 EXE。"]
+                    userInfo: [NSLocalizedDescriptionKey: AppLanguage.text("复制完成，但未能在目标目录找到原 EXE。")]
                 )
             }
 
@@ -436,10 +484,10 @@ final class AppStore: ObservableObject {
             games[idx].updatedAt = Date()
             save()
             scanResult = GameScanner.scanGameFolder(destinationURL)
-            statusMessage = "已复制到 Wine C 盘：C:\\Games\\\(destinationURL.lastPathComponent)"
+            status = AppMessage("已复制到 Wine C 盘：C:\\Games\\{1}", "\(destinationURL.lastPathComponent)")
         } catch {
             try? fm.removeItem(at: temporaryURL)
-            statusMessage = "复制到 Wine C 盘失败：\(error.localizedDescription)"
+            status = AppMessage("复制到 Wine C 盘失败：{1}", "\(error.localizedDescription)")
         }
     }
 
@@ -456,7 +504,7 @@ final class AppStore: ObservableObject {
             }
             if game.engineHint == "未识别" { game.engineHint = "Nintendo Switch" }
         }
-        statusMessage = "已选择 ROM：\(rom.lastPathComponent)"
+        status = AppMessage("已选择 ROM：{1}", "\(rom.lastPathComponent)")
     }
 
     func chooseEmulatorApp() {
@@ -466,13 +514,13 @@ final class AppStore: ObservableObject {
             game.emulatorAppPath = app.path
             game.platform = .switchEmu
         }
-        statusMessage = "已设置模拟器：\(app.lastPathComponent)"
+        status = AppMessage("已设置模拟器：{1}", "\(app.lastPathComponent)")
     }
 
     // —— 游戏图标：自定义覆盖；留空则由 GameIconResolver 自动提取（Windows EXE 内嵌图标 / 目录图片）——
     func chooseCustomIconForSelectedGame() {
         guard let idx = selectedIndex else {
-            statusMessage = "请先选择一个游戏配置"
+            status = AppMessage("请先选择一个游戏配置")
             return
         }
         let start = games[idx].iconPath.isEmpty ? games[idx].gameFolderPath : games[idx].iconPath
@@ -482,9 +530,9 @@ final class AppStore: ObservableObject {
         do {
             let dest = try GameIconStorage.replace(from: picked, gameID: games[idx].id, in: iconsDir)
             updateSelected { $0.iconPath = dest.path }
-            statusMessage = "已设置自定义图标：\(picked.lastPathComponent)"
+            status = AppMessage("已设置自定义图标：{1}", "\(picked.lastPathComponent)")
         } catch {
-            statusMessage = "设置图标失败：\(error.localizedDescription)"
+            status = AppMessage("设置图标失败：{1}", "\(error.localizedDescription)")
         }
     }
 
@@ -492,7 +540,7 @@ final class AppStore: ObservableObject {
         guard let idx = selectedIndex else { return }
         removeStoredIconFiles(for: games[idx].id)
         updateSelected { $0.iconPath = "" }
-        statusMessage = "已恢复默认图标"
+        status = AppMessage("已恢复默认图标")
     }
 
     var selectedGameHasCustomIcon: Bool {
@@ -504,7 +552,7 @@ final class AppStore: ObservableObject {
         guard let game = selectedGame else { return }
         GameIconResolver.clearRemoteCache(for: game, cacheDirectory: iconsDir.appendingPathComponent("cache"))
         touchSelected()
-        statusMessage = "正在重新获取封面…"
+        status = AppMessage("正在重新获取封面…")
     }
 
     private func removeStoredIconFiles(for id: UUID) {
@@ -519,14 +567,14 @@ final class AppStore: ObservableObject {
         guard let f = PlatformPickers.chooseFile(startingAt: preferredKeysPath, prompt: "选择 prod.keys", message: "请选择你从自己持有的 Switch 主机导出的 prod.keys") else { return }
         preferredKeysPath = f.path
         save()
-        statusMessage = "已导入 prod.keys（你自备）"
+        status = AppMessage("已导入 prod.keys（你自备）")
     }
 
     func chooseSwitchFirmware() {
         guard let f = PlatformPickers.chooseFolder(startingAt: preferredFirmwarePath, prompt: "选择固件文件夹", message: "请选择包含 Switch 固件（一组 .nca）的文件夹") else { return }
         preferredFirmwarePath = f.path
         save()
-        statusMessage = "已设置固件目录（你自备）"
+        status = AppMessage("已设置固件目录（你自备）")
     }
 
     var switchKeysReady: Bool {
@@ -551,7 +599,7 @@ final class AppStore: ObservableObject {
 
     func renameGame(_ id: UUID, to name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let committed = trimmed.isEmpty ? "未命名游戏" : trimmed
+        let committed = trimmed.isEmpty ? AppLanguage.text("未命名游戏") : trimmed
         guard let index = games.firstIndex(where: { $0.id == id }), games[index].name != committed else { return }
         GameIconResolver.preserveCachedCover(for: games[index], cacheDirectory: iconsDir.appendingPathComponent("cache"))
         games[index].name = committed
@@ -574,15 +622,15 @@ final class AppStore: ObservableObject {
     func repairSelectedGameFonts() {
         guard permitIndependentRuntimeLaunch() else { return }
         guard let game = selectedGame, game.platform == .windows else {
-            statusMessage = "请先选择一个 Windows 游戏配置"
+            status = AppMessage("请先选择一个 Windows 游戏配置")
             return
         }
         guard !game.prefixDir.isEmpty else {
-            statusMessage = "请先设置 Wine Prefix"
+            status = AppMessage("请先设置 Wine Prefix")
             return
         }
         guard let wineBinary = RuntimeManager.resolveWineBinary(preferred: preferredWineBinaryPath) else {
-            statusMessage = "未找到 Wine。请先在运行环境中选择或安装 Wine。"
+            status = AppMessage("未找到 Wine。请先在运行环境中选择或安装 Wine。")
             return
         }
 
@@ -590,8 +638,8 @@ final class AppStore: ObservableObject {
         let prefixPath = game.prefixDir
         let profile = WineFontCompatibility.profile(for: game)
         isManagingFontCompatibility = true
-        fontCompatibilityStatusText = "正在使用当前 Wine 检测并修复 \(profile.title)字体映射…"
-        statusMessage = "正在修复中日文字体兼容…"
+        fontCompatibilityStatusText = AppLanguage.text("正在使用当前 Wine 检测并修复 {1}字体映射…", "\(profile.title)")
+        status = AppMessage("正在修复中日文字体兼容…")
 
         Task {
             do {
@@ -605,13 +653,13 @@ final class AppStore: ObservableObject {
                 if selectedGameID == gameID {
                     fontCompatibilityStatusText = report.summary
                 }
-                statusMessage = report.summary
+                status = AppMessage(report.summary)
             } catch {
                 let detail = error.localizedDescription
                 if selectedGameID == gameID {
-                    fontCompatibilityStatusText = "修复失败：\(detail)"
+                    fontCompatibilityStatusText = AppLanguage.text("修复失败：{1}", "\(detail)")
                 }
-                statusMessage = "字体修复失败：\(detail)"
+                status = AppMessage("字体修复失败：{1}", "\(detail)")
             }
             isManagingFontCompatibility = false
         }
@@ -620,23 +668,23 @@ final class AppStore: ObservableObject {
     func restoreSelectedGameFonts() {
         guard permitIndependentRuntimeLaunch() else { return }
         guard let game = selectedGame, game.platform == .windows else {
-            statusMessage = "请先选择一个 Windows 游戏配置"
+            status = AppMessage("请先选择一个 Windows 游戏配置")
             return
         }
         guard WineFontCompatibility.hasRepairRecord(prefixPath: game.prefixDir) else {
-            statusMessage = "当前 Prefix 没有 Shiori 字体修复记录"
+            status = AppMessage("当前 Prefix 没有 Shiori 字体修复记录")
             return
         }
         guard let wineBinary = RuntimeManager.resolveWineBinary(preferred: preferredWineBinaryPath) else {
-            statusMessage = "未找到 Wine。无法安全撤销字体修复。"
+            status = AppMessage("未找到 Wine。无法安全撤销字体修复。")
             return
         }
 
         let gameID = game.id
         let prefixPath = game.prefixDir
         isManagingFontCompatibility = true
-        fontCompatibilityStatusText = "正在撤销 Shiori 写入的字体映射…"
-        statusMessage = "正在撤销字体修复…"
+        fontCompatibilityStatusText = AppLanguage.text("正在撤销 Shiori 写入的字体映射…")
+        status = AppMessage("正在撤销字体修复…")
 
         Task {
             do {
@@ -646,38 +694,43 @@ final class AppStore: ObservableObject {
                 if selectedGameID == gameID {
                     fontCompatibilityStatusText = report.summary
                 }
-                statusMessage = report.summary
+                status = AppMessage(report.summary)
             } catch {
                 let detail = error.localizedDescription
                 if selectedGameID == gameID {
-                    fontCompatibilityStatusText = "撤销失败：\(detail)"
+                    fontCompatibilityStatusText = AppLanguage.text("撤销失败：{1}", "\(detail)")
                 }
-                statusMessage = "撤销字体修复失败：\(detail)"
+                status = AppMessage("撤销字体修复失败：{1}", "\(detail)")
             }
             isManagingFontCompatibility = false
         }
     }
 
+    func refreshLocalizedCompatibilityStatus() {
+        if !isManagingFontCompatibility { refreshSelectedFontCompatibilityStatus() }
+        if !isManagingWineSteamCompat { refreshWineSteamCompatStatus() }
+    }
+
     private func refreshSelectedFontCompatibilityStatus() {
         guard let game = selectedGame, game.platform == .windows else {
-            fontCompatibilityStatusText = "Switch 游戏不使用 Wine 字体兼容层。"
+            fontCompatibilityStatusText = AppLanguage.text("Switch 游戏不使用 Wine 字体兼容层。")
             return
         }
         guard !game.prefixDir.isEmpty else {
-            fontCompatibilityStatusText = "请先设置 Wine Prefix。"
+            fontCompatibilityStatusText = AppLanguage.text("请先设置 Wine Prefix。")
             return
         }
         let profile = WineFontCompatibility.profile(for: game)
         fontCompatibilityStatusText = WineFontCompatibility.hasRepairRecord(prefixPath: game.prefixDir)
-            ? "当前 Prefix 已有 Shiori 字体修复记录；可再次检测以补齐或切换到\(profile.title)字形。"
-            : "尚未修复。将按\(profile.title)模式映射缺失的 Windows 中日文字体。"
+            ? AppLanguage.text("当前 Prefix 已有 Shiori 字体修复记录；可再次检测以补齐或切换到{1}字形。", "\(profile.title)")
+            : AppLanguage.text("尚未修复。将按{1}模式映射缺失的 Windows 中日文字体。", "\(profile.title)")
     }
 
     func chooseWineBinary() {
         let start = preferredWineBinaryPath
         guard let file = PlatformPickers.chooseWineBinary(startingAt: start) else { return }
         preferredWineBinaryPath = file.path
-        statusMessage = "已设置 Wine 路径（优先使用）"
+        status = AppMessage("已设置 Wine 路径（优先使用）")
         refreshRuntimeStatus()
     }
 
@@ -685,13 +738,13 @@ final class AppStore: ObservableObject {
         let start = preferredWineAppPath
         guard let app = PlatformPickers.chooseApp(startingAt: start, prompt: "选择 Wine.app", message: "请选择 Wine Stable.app 或 Wine.app") else { return }
         preferredWineAppPath = app.path
-        statusMessage = "已记录 Wine.app 路径"
+        status = AppMessage("已记录 Wine.app 路径")
         refreshRuntimeStatus()
     }
 
     func openSelectedGameFolder() {
         guard let path = selectedGame?.gameFolderPath, !path.isEmpty else {
-            statusMessage = "当前配置还没有游戏文件夹"
+            status = AppMessage("当前配置还没有游戏文件夹")
             return
         }
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
@@ -700,21 +753,32 @@ final class AppStore: ObservableObject {
     func refreshSteamLibraries(userInitiated: Bool = false) {
         wantsSteamRefreshConfirmation = wantsSteamRefreshConfirmation || userInitiated
         guard !isSteamLibraryBusy else { return }
+        lastSteamRefreshRequestAt = Date()
         steamSnapshotLoader.request(SteamLibraryScanInput(home: homeDirectory, appDataDirectory: appDataDir,
             contexts: resolveWineSteamCleanupContexts()), force: userInitiated)
     }
 
+    /// Periodic background refresh: skipped while no Shiori window is visible
+    /// (for example behind a full-screen game) and slowed down while inactive.
+    func refreshSteamLibrariesIfDue(isAppActive: Bool, isWindowVisible: Bool, now: Date = Date()) {
+        guard SteamRefreshSchedule.shouldRefresh(now: now, lastRefresh: lastSteamRefreshRequestAt,
+                                                 isAppActive: isAppActive, isWindowVisible: isWindowVisible) else { return }
+        refreshSteamLibraries()
+    }
+
     func applySteamSnapshot(_ snapshot: SteamLibrarySnapshot) {
         guard !isSteamLibraryBusy else { return }
-        macSteamGames = snapshot.macGames
-        wineSteamGames = snapshot.wineGames
-        wineSteamInstallStatuses = snapshot.installStatuses
+        // Assign only what changed: every @Published write re-renders the
+        // whole window, and most periodic scans find nothing new.
+        if macSteamGames != snapshot.macGames { macSteamGames = snapshot.macGames }
+        if wineSteamGames != snapshot.wineGames { wineSteamGames = snapshot.wineGames }
+        if wineSteamInstallStatuses != snapshot.installStatuses { wineSteamInstallStatuses = snapshot.installStatuses }
         steamLibraryBindings = snapshot.bindings
-        isWineSteamRunning = snapshot.isRunning
-        let summary = "Mac Steam \(macSteamGames.count) 个 · Wine Steam \(wineSteamGames.count) 个"
-        steamLibraryStatusText = summary
+        if isWineSteamRunning != snapshot.isRunning { isWineSteamRunning = snapshot.isRunning }
+        let summary = AppLanguage.text("Mac Steam {1} 个 · Wine Steam {2} 个", "\(macSteamGames.count)", "\(wineSteamGames.count)")
+        if steamLibraryStatusText != summary { steamLibraryStatusText = summary }
         if wantsSteamRefreshConfirmation {
-            statusMessage = "已刷新 Steam 库：\(summary)"
+            status = AppMessage("已刷新 Steam 库：{1}", "\(summary)")
             wantsSteamRefreshConfirmation = false
         }
     }
@@ -724,14 +788,14 @@ final class AppStore: ObservableObject {
             // A staged update blocks new launches, but the user must still be
             // able to close Steam before the update can be installed.
             guard !isManagingFontCompatibility else {
-                statusMessage = "请等待字体配置完成，再关闭 Wine Steam。"
+                status = AppMessage("请等待字体配置完成，再关闭 Wine Steam。")
                 return nil
             }
         } else {
             guard permitRuntimeLaunch() else { return nil }
         }
         guard let lease = steamOperations.begin(kind) else {
-            statusMessage = "已有 Steam 操作正在进行，请等待完成。"
+            status = AppMessage("已有 Steam 操作正在进行，请等待完成。")
             return nil
         }
         isSteamLibraryBusy = true
@@ -818,13 +882,13 @@ final class AppStore: ObservableObject {
         let allowedRoots = wineSteamappsURLsForManagement()
         let protectedRoots = SteamLibraryManager.macSteamappsURLs(home: homeDirectory)
         let contexts = contextsManagingLibrary(target)
-        statusMessage = "正在从 Mac Steam 本地预填充：\(game.name)"
+        status = AppMessage("正在从 Mac Steam 本地预填充：{1}", "\(game.name)")
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.finishSteamOperation(lease) }
             let stopped = await self.stopSteamContexts(contexts)
             guard stopped.didStop else {
-                self.statusMessage = "无法确认 Wine Steam 已完全退出，已取消导入。"
+                self.status = AppMessage("无法确认 Wine Steam 已完全退出，已取消导入。")
                 return
             }
             do {
@@ -832,9 +896,9 @@ final class AppStore: ObservableObject {
                     try SteamLibraryManager.prefillWineSteam(from: game, to: target,
                         protectedRoots: protectedRoots, allowedRoots: allowedRoots)
                 }.value
-                self.steamLibraryStatusText = "已预填充 \(report.copiedFiles) 个文件，跳过 \(report.skippedFiles) 项"
-                self.statusMessage = "已本地预填充 \(game.name)：\(report.copiedSizeLabel)。这不是完整安装；Wine Steam 仍会下载 Windows 文件和校验不匹配的内容。"
-            } catch { self.statusMessage = "导入失败：\(error.localizedDescription)" }
+                self.steamLibraryStatusText = AppLanguage.text("已预填充 {1} 个文件，跳过 {2} 项", "\(report.copiedFiles)", "\(report.skippedFiles)")
+                self.status = AppMessage("已本地预填充 {1}：{2}。这不是完整安装；Wine Steam 仍会下载 Windows 文件和校验不匹配的内容。", "\(game.name)", "\(report.copiedSizeLabel)")
+            } catch { self.status = AppMessage("导入失败：{1}", "\(error.localizedDescription)") }
         }
         steamOperations.track(task, for: lease)
     }
@@ -846,7 +910,7 @@ final class AppStore: ObservableObject {
         }
         guard !isInsideMacSteamLibrary(existing),
               !game.installPath.isEmpty, fm.fileExists(atPath: game.installPath) else {
-            statusMessage = "源目录不可用，或目标涉及 Mac Steam 原生库，已拒绝重置。"
+            status = AppMessage("源目录不可用，或目标涉及 Mac Steam 原生库，已拒绝重置。")
             return
         }
         guard let lease = beginSteamOperation(.importing) else { return }
@@ -854,13 +918,13 @@ final class AppStore: ObservableObject {
         let allowedRoots = wineSteamappsURLsForManagement()
         let protectedRoots = SteamLibraryManager.macSteamappsURLs(home: homeDirectory)
         let contexts = contextsManagingLibrary(target)
-        statusMessage = "正在重置 Wine 侧文件并重新预填充：\(game.name)"
+        status = AppMessage("正在重置 Wine 侧文件并重新预填充：{1}", "\(game.name)")
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.finishSteamOperation(lease) }
             let stopped = await self.stopSteamContexts(contexts)
             guard stopped.didStop else {
-                self.statusMessage = "无法确认 Wine Steam 已完全退出，已取消重置。"
+                self.status = AppMessage("无法确认 Wine Steam 已完全退出，已取消重置。")
                 return
             }
             do {
@@ -869,43 +933,43 @@ final class AppStore: ObservableObject {
                     return try SteamLibraryManager.prefillWineSteam(from: game, to: target,
                         protectedRoots: protectedRoots, allowedRoots: allowedRoots)
                 }.value
-                self.statusMessage = "已重新预填充 \(game.name)：\(report.copiedSizeLabel)。下一步请点“安装/验证”。"
-            } catch { self.statusMessage = "重置预填充失败：\(error.localizedDescription)" }
+                self.status = AppMessage("已重新预填充 {1}：{2}。下一步请点“安装/验证”。", "\(game.name)", "\(report.copiedSizeLabel)")
+            } catch { self.status = AppMessage("重置预填充失败：{1}", "\(error.localizedDescription)") }
         }
         steamOperations.track(task, for: lease)
     }
 
     func deleteWineSteamGame(_ game: SteamLibraryGame) {
         guard !isInsideMacSteamLibrary(game) else {
-            statusMessage = "拒绝删除：该路径位于 Mac Steam 原生库内。请在 Mac Steam 中管理它。"
+            status = AppMessage("拒绝删除：该路径位于 Mac Steam 原生库内。请在 Mac Steam 中管理它。")
             return
         }
         guard let lease = beginSteamOperation(.deleting) else { return }
         let allowedRoots = wineSteamappsURLsForManagement()
         let protectedRoots = SteamLibraryManager.macSteamappsURLs(home: homeDirectory)
         let contexts = contextsManagingLibrary(URL(fileURLWithPath: game.steamappsPath))
-        statusMessage = "正在删除 Wine Steam 文件：\(game.name)"
+        status = AppMessage("正在删除 Wine Steam 文件：{1}", "\(game.name)")
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.finishSteamOperation(lease) }
             let stopped = await self.stopSteamContexts(contexts)
             guard stopped.didStop else {
-                self.statusMessage = "无法确认 Wine Steam 已完全退出，已取消删除。"
+                self.status = AppMessage("无法确认 Wine Steam 已完全退出，已取消删除。")
                 return
             }
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try SteamLibraryManager.deleteWineGame(game, protectedRoots: protectedRoots, allowedRoots: allowedRoots)
                 }.value
-                self.statusMessage = "已删除 Wine Steam 文件：\(game.name)"
-            } catch { self.statusMessage = "删除失败：\(error.localizedDescription)" }
+                self.status = AppMessage("已删除 Wine Steam 文件：{1}", "\(game.name)")
+            } catch { self.status = AppMessage("删除失败：{1}", "\(error.localizedDescription)") }
         }
         steamOperations.track(task, for: lease)
     }
 
     func openWineSteamGameFolder(_ game: SteamLibraryGame) {
         guard !game.installPath.isEmpty, fm.fileExists(atPath: game.installPath) else {
-            statusMessage = "Wine Steam 游戏目录不存在"
+            status = AppMessage("Wine Steam 游戏目录不存在")
             return
         }
         NSWorkspace.shared.open(URL(fileURLWithPath: game.installPath, isDirectory: true))
@@ -914,7 +978,7 @@ final class AppStore: ObservableObject {
     @discardableResult
     func launchWineSteamInstall(for game: SteamLibraryGame, afterPrefillReport: SteamPrefillReport? = nil) -> Bool {
         guard !game.appID.isEmpty, let context = contextForSteamGame(game) else {
-            statusMessage = "未找到该游戏所属库的 Wine Steam，请安装客户端或刷新游戏库后重试。"
+            status = AppMessage("未找到该游戏所属库的 Wine Steam，请安装客户端或刷新游戏库后重试。")
             return false
         }
         guard let lease = beginSteamOperation(.launching) else { return false }
@@ -925,11 +989,11 @@ final class AppStore: ObservableObject {
             guard let self else { return }
             defer { self.finishSteamOperation(lease) }
             _ = await self.launchWineSteam(extraArguments: [url],
-                successMessage: "已向该库所属 Wine Steam 发送安装/验证请求：\(game.name)",
-                missingSteamMessage: "未找到该游戏所属的 Wine Steam。",
+                successMessage: AppMessage("已向该库所属 Wine Steam 发送安装/验证请求：{1}", "\(game.name)"),
+                missingSteamMessage: AppMessage("未找到该游戏所属的 Wine Steam。"),
                 allowInstallerFallback: false, contextOverride: context)
             if !Task.isCancelled, let report = afterPrefillReport {
-                self.steamLibraryStatusText = "已预填充 \(report.copiedFiles) 个文件，等待 Steam 验证"
+                self.steamLibraryStatusText = AppLanguage.text("已预填充 {1} 个文件，等待 Steam 验证", "\(report.copiedFiles)")
             }
         }
         steamOperations.track(task, for: lease)
@@ -942,7 +1006,7 @@ final class AppStore: ObservableObject {
             guard let self else { return }
             defer { self.finishSteamOperation(lease) }
             _ = await self.launchWineSteam(extraArguments: [], successMessage: nil,
-                missingSteamMessage: "未找到 Windows Steam（Steam.exe）。请先安装 Wine 版 Steam。",
+                missingSteamMessage: AppMessage("未找到 Windows Steam（Steam.exe）。请先安装 Wine 版 Steam。"),
                 allowInstallerFallback: true)
         }
         steamOperations.track(task, for: lease)
@@ -979,7 +1043,7 @@ final class AppStore: ObservableObject {
             return
         }
         guard let context = contextForSteamGame(game) else {
-            statusMessage = "未找到该游戏所属库的 Wine Steam，请刷新游戏库后重试。"
+            status = AppMessage("未找到该游戏所属库的 Wine Steam，请刷新游戏库后重试。")
             return
         }
         guard let lease = beginSteamOperation(.launching) else { return }
@@ -1007,15 +1071,21 @@ final class AppStore: ObservableObject {
 
     private func launchWineSteamGameAfterClientReady(_ game: SteamLibraryGame, in context: WineSteamEntryContext) async {
         guard !Task.isCancelled else { return }
-        statusMessage = "正在启动游戏所属的 Wine Steam：\(game.name)"
-        guard await launchWineSteam(extraArguments: [], successMessage: "正在等待 Wine Steam 客户端就绪…",
-            missingSteamMessage: "未找到该游戏所属的 Wine Steam。", allowInstallerFallback: false,
+        // Only a client that Shiori starts for this game may be quit later;
+        // a Steam the user already had open stays open.
+        let steamWasRunning = await Task.detached(priority: .utility) {
+            !WineSteamProcessService.mainClientPIDs(in: context.prefixPath).isEmpty
+        }.value
+        guard !Task.isCancelled else { return }
+        status = AppMessage("正在启动游戏所属的 Wine Steam：{1}", "\(game.name)")
+        guard await launchWineSteam(extraArguments: [], successMessage: AppMessage("正在等待 Wine Steam 客户端就绪…"),
+            missingSteamMessage: AppMessage("未找到该游戏所属的 Wine Steam。"), allowInstallerFallback: false,
             contextOverride: context), !Task.isCancelled else { return }
         let ready = await waitForWineSteamClient(in: context, timeout: 20)
         guard !Task.isCancelled else { return }
         guard ready else {
             isWineSteamRunning = false
-            statusMessage = "未能确认 Wine Steam 客户端已启动，已取消启动 \(game.name)。"
+            status = AppMessage("未能确认 Wine Steam 客户端已启动，已取消启动 {1}。", "\(game.name)")
             return
         }
         isWineSteamRunning = true
@@ -1024,20 +1094,111 @@ final class AppStore: ObservableObject {
         }.value
         guard !Task.isCancelled else { return }
         if !existing.isEmpty {
-            confirmWineSteamGameLaunch(game, message: "\(game.name) 已在运行。")
+            confirmWineSteamGameLaunch(game, message: AppMessage("{1} 已在运行。", "\(game.name)"))
             return
         }
         do { try await Task.sleep(for: .seconds(1)) } catch { return }
         guard await launchWineSteam(extraArguments: ["steam://rungameid/\(game.appID)"],
-            successMessage: "已发送启动请求，正在确认游戏进程…", missingSteamMessage: "未找到游戏所属的 Wine Steam。",
+            successMessage: AppMessage("已发送启动请求，正在确认游戏进程…"), missingSteamMessage: AppMessage("未找到游戏所属的 Wine Steam。"),
             allowInstallerFallback: false, contextOverride: context), !Task.isCancelled else { return }
         let launched = await waitForWineSteamGame(game, in: context, excluding: existing, timeout: 30)
         guard !Task.isCancelled else { return }
         if launched {
-            confirmWineSteamGameLaunch(game, message: "已确认启动：\(game.name)")
+            confirmWineSteamGameLaunch(game, message: AppMessage("已确认启动：{1}", "\(game.name)"))
+            if !steamWasRunning { startWineSteamAutoQuitMonitor(for: context) }
         } else {
-            statusMessage = "已发送启动请求，但 30 秒内未检测到 \(game.name) 的进程；请在 Steam 客户端中查看提示。"
+            status = AppMessage("已发送启动请求，但 30 秒内未检测到 {1} 的进程；请在 Steam 客户端中查看提示。", "\(game.name)")
         }
+    }
+
+    // MARK: - Quit Wine Steam after its games exit
+
+    private func startWineSteamAutoQuitMonitor(for context: WineSteamEntryContext) {
+        guard autoQuitWineSteamAfterGame else { return }
+        let key = context.prefixPath
+        // One monitor per Prefix observes every game in it.
+        guard wineSteamAutoQuitTasks[key] == nil else { return }
+        let id = UUID()
+        let task = Task { [weak self] in
+            await self?.monitorWineSteamSession(context)
+            guard let self, self.wineSteamAutoQuitTasks[key]?.id == id else { return }
+            self.wineSteamAutoQuitTasks[key] = nil
+        }
+        wineSteamAutoQuitTasks[key] = (id, task)
+    }
+
+    private func cancelWineSteamAutoQuitMonitors() {
+        for entry in wineSteamAutoQuitTasks.values { entry.task.cancel() }
+        wineSteamAutoQuitTasks.removeAll()
+    }
+
+    private func monitorWineSteamSession(_ context: WineSteamEntryContext) async {
+        let prefix = context.prefixPath
+        var idleSince: Date?
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: WineSteamAutoQuitPolicy.pollInterval) } catch { return }
+            guard autoQuitWineSteamAfterGame else { return }
+            let observation = await Task.detached(priority: .utility) { () -> WineSteamAutoQuitPolicy.Observation in
+                let observed = WineSteamProcessService.sessionObservation(in: prefix)
+                guard observed == .idle else { return observed }
+                return WineSteamActivity.isBusy(context: context) ? .steamBusy : .idle
+            }.value
+            guard !Task.isCancelled else { return }
+            switch WineSteamAutoQuitPolicy.decide(observation, idleSince: idleSince, now: Date()) {
+            case .stopMonitoring:
+                return
+            case .keepWaiting(let since):
+                idleSince = since
+            case .requestShutdown:
+                if await quitIdleWineSteam(context) { return }
+                idleSince = nil
+            }
+        }
+    }
+
+    /// true when monitoring is finished (Steam quit, or Shiori gave up);
+    /// false when a game or a user operation appeared and monitoring goes on.
+    private func quitIdleWineSteam(_ context: WineSteamEntryContext) async -> Bool {
+        let prefix = context.prefixPath
+        guard launchingWineSteamAppIDs.isEmpty, steamOperations.active == nil else { return false }
+        // Authoritative check, including processes started without
+        // WINEPREFIX, and Steam must not still be syncing or downloading.
+        let safeToQuit = await Task.detached(priority: .utility) { () -> Bool in
+            guard let others = WineSteamProcessService.nonClientProcessesResult(in: prefix), others.isEmpty else { return false }
+            return !WineSteamActivity.isBusy(context: context)
+        }.value
+        guard !Task.isCancelled, safeToQuit,
+              launchingWineSteamAppIDs.isEmpty, steamOperations.active == nil else { return false }
+        let preferred = preferredWineBinaryPath
+        let requested = await Task.detached(priority: .utility) { () -> Bool in
+            guard let wine = RuntimeManager.resolveWineBinary(preferred: preferred) else { return false }
+            return WineSteamProcessService.requestGracefulShutdown(context: context, wineBinary: wine)
+        }.value
+        guard requested else { return true }
+        status = AppMessage("游戏已结束，正在关闭由 Shiori 启动的 Wine Steam…")
+
+        let deadline = Date().addingTimeInterval(WineSteamAutoQuitPolicy.shutdownTimeout)
+        while Date() < deadline {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return true }
+            let mains = await Task.detached(priority: .utility) {
+                WineSteamProcessService.mainClientPIDs(in: prefix)
+            }.value
+            guard !Task.isCancelled else { return true }
+            guard mains.isEmpty else { continue }
+            // Steam has quit: remove helpers and the Prefix shell it left behind.
+            if steamOperations.active == nil, let lease = beginSteamOperation(.stopping) {
+                _ = await Task.detached(priority: .utility) {
+                    WineSteamProcessService.clearStaleShell(in: prefix)
+                }.value
+                isWineSteamRunning = false
+                status = AppMessage("游戏已结束，已关闭 Wine Steam。")
+                finishSteamOperation(lease)
+            }
+            return true
+        }
+        // Status text is looked up verbatim for translation, so it is literal.
+        status = AppMessage("Wine Steam 未在 60 秒内退出，已保持运行。")
+        return true
     }
 
     private func waitForWineSteamClient(in context: WineSteamEntryContext, timeout: TimeInterval) async -> Bool {
@@ -1067,8 +1228,8 @@ final class AppStore: ObservableObject {
         return false
     }
 
-    private func confirmWineSteamGameLaunch(_ game: SteamLibraryGame, message: String) {
-        statusMessage = message
+    private func confirmWineSteamGameLaunch(_ game: SteamLibraryGame, message: AppMessage) {
+        status = message
         guard launchedWineSteamAppIDs.insert(game.appID).inserted else { return }
         save()
     }
@@ -1076,8 +1237,8 @@ final class AppStore: ObservableObject {
     @discardableResult
     private func launchWineSteam(
         extraArguments: [String],
-        successMessage: String?,
-        missingSteamMessage: String,
+        successMessage: AppMessage?,
+        missingSteamMessage: AppMessage,
         allowInstallerFallback: Bool,
         contextOverride: WineSteamEntryContext? = nil
     ) async -> Bool {
@@ -1089,7 +1250,7 @@ final class AppStore: ObservableObject {
         guard !Task.isCancelled, permitRuntimeLaunch() else { return false }
 
         guard !wineBinary.isEmpty else {
-            statusMessage = "未检测到 Wine。请先在 P2 选择/安装 Wine。"
+            status = AppMessage("未检测到 Wine。请先在 P2 选择/安装 Wine。")
             return false
         }
 
@@ -1097,25 +1258,31 @@ final class AppStore: ObservableObject {
             if allowInstallerFallback, launchSteamInstallerIfAvailable(wineBinary: wineBinary) {
                 return true
             }
-            statusMessage = missingSteamMessage
+            status = missingSteamMessage
             return false
         }
 
         do {
             try fm.createDirectory(atPath: context.prefixPath, withIntermediateDirectories: true, attributes: nil)
         } catch {
-            statusMessage = "无法创建/访问 Steam Prefix：\(error.localizedDescription)"
+            status = AppMessage("无法创建/访问 Steam Prefix：{1}", "\(error.localizedDescription)")
             return false
         }
 
         var cleanupCount = 0
         var arguments = extraArguments
         var reopenedExistingClient = false
+        let existingSteamPIDs = await Task.detached(priority: .utility) {
+            WineSteamProcessService.mainClientPIDs(in: context.prefixPath)
+        }.value
+        guard !Task.isCancelled else { return false }
+        var compatNotice: String?
+        if existingSteamPIDs.isEmpty {
+            // Steam 未运行时补齐兼容层，避免与运行中的客户端竞争注册表和 DLL。
+            compatNotice = await applyWineSteamCompatibility(context: context, wineBinary: wineBinary, force: false)
+            guard !Task.isCancelled, permitRuntimeLaunch() else { return false }
+        }
         if extraArguments.isEmpty {
-            let existingSteamPIDs = await Task.detached(priority: .utility) {
-                WineSteamProcessService.mainClientPIDs(in: context.prefixPath)
-            }.value
-            guard !Task.isCancelled else { return false }
             if existingSteamPIDs.isEmpty {
                 cleanupCount = await Task.detached(priority: .userInitiated) {
                     WineSteamProcessService.clearStaleShell(in: context.prefixPath)
@@ -1137,12 +1304,19 @@ final class AppStore: ObservableObject {
         process.executableURL = URL(fileURLWithPath: wineBinary)
         process.arguments = [context.steamExePath, "-no-cef-sandbox", "-foreground"] + arguments
         process.currentDirectoryURL = URL(fileURLWithPath: context.steamExePath).deletingLastPathComponent()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        // Steam 及由它启动的游戏的输出写入日志，便于排查 Steam 启动游戏的问题。
+        let logHandle = wineSteamLogHandle(arguments: process.arguments ?? [], prefixPath: context.prefixPath)
+        process.standardOutput = logHandle ?? FileHandle.nullDevice
+        process.standardError = logHandle ?? FileHandle.nullDevice
+        if let logHandle {
+            process.terminationHandler = { _ in try? logHandle.close() }
+        }
 
         var env = ProcessInfo.processInfo.environment
         env["WINEPREFIX"] = context.prefixPath
-        env["WINEDEBUG"] = "-all"
+        env["WINEDEBUG"] = wineSteamCompat.diagnosticLogging ? "err+all,fixme-all" : "-all"
+        if !wineSteamCompat.diagnosticLogging { env["MVK_CONFIG_LOG_LEVEL"] = "0" }
+        env.removeValue(forKey: "WINEDLLOVERRIDES")
         if let adapter = WineDockIcons.adapter {
             let games = wineSteamGames.filter {
                 SteamLibraryRouting.context(for: $0, bindings: steamLibraryBindings)?.prefixPath == context.prefixPath
@@ -1163,23 +1337,206 @@ final class AppStore: ObservableObject {
         do {
             try process.run()
             if let successMessage {
-                statusMessage = successMessage
+                status = successMessage
             } else if reopenedExistingClient {
-                statusMessage = "Wine Steam 已在运行，已请求重新显示主窗口。"
+                status = AppMessage("Wine Steam 已在运行，已请求重新显示主窗口。")
             } else if cleanupCount > 0 {
-                statusMessage = "已清理 \(cleanupCount) 个 Wine Steam 残留进程并启动客户端（\(context.sourceLabel)）。"
+                status = AppMessage("已清理 {1} 个 Wine Steam 残留进程并启动客户端（{2}）。", "\(cleanupCount)", "\(context.sourceLabel)")
             } else {
-                statusMessage = "已启动 Wine Steam（\(context.sourceLabel)）。"
+                status = AppMessage("已启动 Wine Steam（{1}）。", "\(context.sourceLabel)")
             }
+            if let compatNotice { status.append(verbatim: " \(compatNotice)") }
             isWineSteamRunning = true
             return true
         } catch {
-            statusMessage = "启动 Wine Steam 失败：\(error.localizedDescription)"
+            try? logHandle?.close()
+            status = AppMessage("启动 Wine Steam 失败：{1}", "\(error.localizedDescription)")
             return false
         }
     }
 
+    // MARK: - Wine Steam 兼容层
+
+    private func wineSteamLogHandle(arguments: [String], prefixPath: String) -> FileHandle? {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd"
+        let url = logsDir.appendingPathComponent("wine-steam-\(formatter.string(from: Date())).log")
+        try? fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: url.path) { _ = fm.createFile(atPath: url.path, contents: nil) }
+        guard let handle = try? FileHandle(forWritingTo: url) else { return nil }
+        _ = try? handle.seekToEnd()
+        let header = "\n[\(Date())] Wine Steam launch\nPREFIX=\(prefixPath)\nARGS=\(arguments.joined(separator: " "))\n"
+        try? handle.write(contentsOf: Data(header.utf8))
+        return handle
+    }
+
+    var wineSteamLogsDirectory: URL { logsDir }
+
+    /// 当前 Wine Steam 库中已安装的游戏（供设置页的单个游戏后端列表使用）。
+    var wineSteamGamesForCompatibility: [SteamLibraryGame] {
+        wineSteamGames.filter { $0.hasManifest && !$0.installPath.isEmpty }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    func perGameBackend(for game: SteamLibraryGame) -> WineGraphicsBackend? {
+        wineSteamCompat.perGameBackend[game.appID]
+    }
+
+    func setPerGameBackend(_ backend: WineGraphicsBackend?, for game: SteamLibraryGame) {
+        guard !game.appID.isEmpty else { return }
+        wineSteamCompat.perGameBackend[game.appID] = backend
+        announceWineSteamCompatChange()
+    }
+
+    /// 设置变更后提示生效时机（实际应用在下次启动 Steam 前进行）。
+    func announceWineSteamCompatChange() {
+        wineSteamCompatStatusText = isWineSteamRunning
+            ? AppLanguage.text("设置已保存。请关闭并重新打开 Wine Steam 后生效。")
+            : AppLanguage.text("设置已保存，将在下次启动 Wine Steam 时应用。")
+    }
+
+    /// 内置 Wine 与 App 包内可用的图形翻译层。
+    nonisolated static func availableCompatLayers(wineBinary: String) -> [WineGraphicsBackend: WineCompatLayerSource] {
+        let root = WineCompatLayers.bundledRoot
+        let libDir = WineCompatLayers.wineLibraryDirectory(wineBinary: wineBinary)
+        var layers: [WineGraphicsBackend: WineCompatLayerSource] = [:]
+        for backend in WineGraphicsBackend.allCases {
+            if let source = WineCompatLayers.locate(backend, root: root, wineLibraryDirectory: libDir) {
+                layers[backend] = source
+            }
+        }
+        return layers
+    }
+
+    /// 所选后端缺失时实际会使用的后端（与应用到 Prefix 时的退路规则一致）。
+    func effectiveCompatBackend(for backend: WineGraphicsBackend) -> WineGraphicsBackend {
+        guard backend != .wined3d else { return .wined3d }
+        let wine = RuntimeManager.resolveWineBinary(preferred: preferredWineBinaryPath) ?? ""
+        let layers = wine.isEmpty ? [:] : Self.availableCompatLayers(wineBinary: wine)
+        return WineSteamCompatibility.effectiveBackend(for: backend, layers: layers)
+    }
+
+    /// 返回需要附加到状态栏的提示；成功且无变化时返回 nil。
+    private func applyWineSteamCompatibility(context: WineSteamEntryContext, wineBinary: String, force: Bool) async -> String? {
+        let settings = wineSteamCompat
+        let games = wineSteamGames.filter {
+            settings.perGameBackend[$0.appID] != nil
+                && SteamLibraryRouting.context(for: $0, bindings: steamLibraryBindings)?.prefixPath == context.prefixPath
+        }
+        let prefix = URL(fileURLWithPath: context.prefixPath, isDirectory: true)
+        let result: Result<WineSteamCompatReport, Error> = await Task.detached(priority: .userInitiated) {
+            let layers = AppStore.availableCompatLayers(wineBinary: wineBinary)
+            let targets = games.compactMap { game -> WineSteamCompatPerGameTarget? in
+                guard let backend = settings.perGameBackend[game.appID] else { return nil }
+                return WineSteamCompatPerGameTarget(appID: game.appID, backend: backend,
+                    executables: WineSteamCompatibility.executableTargets(installPath: game.installPath))
+            }
+            do {
+                return .success(try WineSteamCompatibility.ensure(prefix: prefix, wineBinary: wineBinary,
+                    settings: settings, layers: layers, perGame: targets, force: force))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        wineSteamCompatRecord = try? WineSteamCompatibility.loadRecord(prefix: prefix)
+        switch result {
+        case .success(let report):
+            wineSteamCompatStatusText = report.summary
+            return report.upToDate ? nil : report.summary
+        case .failure(WineSteamCompatError.prefixNotInitialized):
+            wineSteamCompatStatusText = WineSteamCompatError.prefixNotInitialized.localizedDescription
+            return nil
+        case .failure(let error):
+            wineSteamCompatStatusText = AppLanguage.text("兼容层应用失败：{1}", "\(error.localizedDescription)")
+            return AppLanguage.text("（兼容层应用失败，详见设置页）")
+        }
+    }
+
+    func refreshWineSteamCompatStatus() {
+        guard let context = resolveWineSteamEntryContext() else {
+            wineSteamCompatRecord = nil
+            wineSteamCompatStatusText = AppLanguage.text("未找到 Wine Steam。安装并启动 Steam 后会自动应用兼容层。")
+            return
+        }
+        let prefix = URL(fileURLWithPath: context.prefixPath, isDirectory: true)
+        do {
+            wineSteamCompatRecord = try WineSteamCompatibility.loadRecord(prefix: prefix)
+            if let record = wineSteamCompatRecord {
+                let formatter = DateFormatter()
+                formatter.locale = AppLanguage.current.locale
+                formatter.dateStyle = .medium
+                formatter.timeStyle = .short
+                var text = AppLanguage.text("已应用于 {1}，最近检查：{2}", "\(context.sourceLabel)", "\(formatter.string(from: record.updatedAt))")
+                if !record.preserved.isEmpty { text += AppLanguage.text("；保留了 {1} 项用户设置", "\(record.preserved.count)") }
+                if !record.unavailable.isEmpty { text += AppLanguage.text("；缺少组件：{1}", "\(record.unavailable.joined(separator: "、"))") }
+                wineSteamCompatStatusText = text
+            } else {
+                wineSteamCompatStatusText = wineSteamCompat.enabled
+                    ? AppLanguage.text("尚未应用，将在下次启动 Wine Steam 时自动应用。")
+                    : AppLanguage.text("兼容层已关闭。")
+            }
+        } catch {
+            wineSteamCompatStatusText = error.localizedDescription
+        }
+    }
+
+    /// 立即重新应用（或在关闭兼容层后撤销）。为避免与运行中的 Steam 竞争，要求 Steam 已退出。
+    func reapplyWineSteamCompatibility() {
+        runWineSteamCompatMaintenance(restore: false)
+    }
+
+    func restoreWineSteamCompatibility() {
+        runWineSteamCompatMaintenance(restore: true)
+    }
+
+    private func runWineSteamCompatMaintenance(restore: Bool) {
+        guard !isManagingWineSteamCompat else { return }
+        guard let context = resolveWineSteamEntryContext() else {
+            wineSteamCompatStatusText = AppLanguage.text("未找到 Wine Steam。")
+            return
+        }
+        let wineBinary = RuntimeManager.resolveWineBinary(preferred: preferredWineBinaryPath) ?? ""
+        guard !wineBinary.isEmpty else {
+            wineSteamCompatStatusText = AppLanguage.text("未检测到 Wine。")
+            return
+        }
+        isManagingWineSteamCompat = true
+        wineSteamCompatStatusText = restore ? AppLanguage.text("正在还原兼容设置…") : AppLanguage.text("正在应用兼容设置…")
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isManagingWineSteamCompat = false }
+            let running = await Task.detached(priority: .utility) {
+                !WineSteamProcessService.mainClientPIDs(in: context.prefixPath).isEmpty
+            }.value
+            guard !running else {
+                self.wineSteamCompatStatusText = AppLanguage.text("请先关闭 Wine Steam 和其中的游戏，再执行此操作。")
+                return
+            }
+            if restore {
+                let prefix = URL(fileURLWithPath: context.prefixPath, isDirectory: true)
+                let result: Result<WineSteamCompatReport, Error> = await Task.detached(priority: .userInitiated) {
+                    do { return .success(try WineSteamCompatibility.restoreAll(prefix: prefix, wineBinary: wineBinary)) }
+                    catch { return .failure(error) }
+                }.value
+                self.wineSteamCompatRecord = try? WineSteamCompatibility.loadRecord(prefix: prefix)
+                switch result {
+                case .success(let report):
+                    // 还原后关闭自动应用，避免下次启动 Steam 时又被写回。
+                    self.wineSteamCompat.enabled = false
+                    self.wineSteamCompatStatusText = report.revertedCount > 0
+                        ? AppLanguage.text("已还原 {1} 项兼容设置，并关闭自动应用。", "\(report.revertedCount)")
+                        : AppLanguage.text("没有需要还原的兼容设置，已关闭自动应用。")
+                case .failure(let error):
+                    self.wineSteamCompatStatusText = AppLanguage.text("还原失败：{1}", "\(error.localizedDescription)")
+                }
+            } else {
+                _ = await self.applyWineSteamCompatibility(context: context, wineBinary: wineBinary, force: true)
+            }
+        }
+    }
+
     func stopWineSteamProcesses() {
+        cancelWineSteamAutoQuitMonitors()
         if steamOperations.cancelLaunch() {
             launchingWineSteamAppIDs.removeAll()
             isSteamLibraryBusy = false
@@ -1187,16 +1544,16 @@ final class AppStore: ObservableObject {
         wineSteamDockActivationTask?.cancel()
         guard let lease = beginSteamOperation(.stopping) else { return }
         let contexts = resolveWineSteamCleanupContexts()
-        statusMessage = "正在关闭 Wine Steam…"
+        status = AppMessage("正在关闭 Wine Steam…")
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.finishSteamOperation(lease) }
             let result = await self.stopSteamContexts(contexts)
             if result.didStop {
                 self.isWineSteamRunning = false
-                self.statusMessage = result.totalHits == 0 ? "未发现正在运行的 Wine Steam 进程。" : "已关闭 Wine Steam 相关进程（命中 \(result.totalHits) 项）。"
+                self.status = result.totalHits == 0 ? AppMessage("未发现正在运行的 Wine Steam 进程。") : AppMessage("已关闭 Wine Steam 相关进程（命中 {1} 项）。", "\(result.totalHits)")
             } else {
-                self.statusMessage = "无法确认 Wine Steam 已完全退出；尚未对游戏文件执行其他操作。"
+                self.status = AppMessage("无法确认 Wine Steam 已完全退出；尚未对游戏文件执行其他操作。")
             }
         }
         steamOperations.track(task, for: lease)
@@ -1231,8 +1588,8 @@ final class AppStore: ObservableObject {
                 }
             }
         }
-        let label = selectedGame?.platform == .switchEmu ? "ROM" : "主程序"
-        statusMessage = "已选择\(label)：\(candidate.exeURL.lastPathComponent)"
+        let label = selectedGame?.platform == .switchEmu ? "ROM" : AppLanguage.text("主程序")
+        status = AppMessage("已选择{1}：{2}", "\(label)", "\(candidate.exeURL.lastPathComponent)")
     }
 
     func saveCurrentFromP1() {
@@ -1256,12 +1613,12 @@ final class AppStore: ObservableObject {
                 game.prefixDir = defaultPrefixDir(for: game.name)
             }
         }
-        statusMessage = "已保存到游戏列表（进入 P2）"
+        status = AppMessage("已保存到游戏列表（进入 P2）")
     }
 
     func startGame() {
         guard let game = selectedGame else {
-            statusMessage = "请先选择一个游戏配置"
+            status = AppMessage("请先选择一个游戏配置")
             return
         }
         startGame(game)
@@ -1275,15 +1632,15 @@ final class AppStore: ObservableObject {
             return
         }
         guard let identity = IndependentGameIdentity(game) else {
-            statusMessage = "启动失败：请先配置主程序和 Wine Prefix。"
+            status = AppMessage("启动失败：请先配置主程序和 Wine Prefix。")
             return
         }
         guard !startingIndependentGames.contains(identity) else {
-            statusMessage = "正在启动：\(game.name)，请稍候。"
+            status = AppMessage("正在启动：{1}，请稍候。", "\(game.name)")
             return
         }
         guard independentGameProcesses[identity]?.isRunning != true else {
-            statusMessage = "\(game.name) 已在运行。"
+            status = AppMessage("{1} 已在运行。", "\(game.name)")
             return
         }
         // Reserve before the first await, across detail, menu and home actions.
@@ -1296,13 +1653,13 @@ final class AppStore: ObservableObject {
                 defer { self.startingIndependentGames.remove(identity) }
                 guard !Task.isCancelled else { return }
                 if running {
-                    self.statusMessage = "\(game.name) 已在运行。"
+                    self.status = AppMessage("{1} 已在运行。", "\(game.name)")
                     return
                 }
                 guard self.permitIndependentRuntimeLaunch() else { return }
                 guard let current = self.games.first(where: { $0.id == game.id }),
                       IndependentGameIdentity(current) == identity else {
-                    self.statusMessage = "配置已更改，已取消旧的启动请求。"
+                    self.status = AppMessage("配置已更改，已取消旧的启动请求。")
                     return
                 }
                 self.independentGameProcesses.removeValue(forKey: identity)
@@ -1310,7 +1667,7 @@ final class AppStore: ObservableObject {
             } catch {
                 guard let self else { return }
                 self.startingIndependentGames.remove(identity)
-                self.statusMessage = "启动已暂缓：\(error.localizedDescription)"
+                self.status = AppMessage("启动已暂缓：{1}", "\(error.localizedDescription)")
             }
         }
     }
@@ -1337,13 +1694,13 @@ final class AppStore: ObservableObject {
                 if let identity { independentGameProcesses[identity] = result.process }
             }
             lastLogPath = result.logURL.path
-            statusMessage = "已尝试启动：\(game.name)"
+            status = AppMessage("已尝试启动：{1}", "\(game.name)")
             if let index = games.firstIndex(where: { $0.id == game.id }) {
                 games[index].updatedAt = Date()
                 save()
             }
         } catch {
-            statusMessage = "启动失败：\(error.localizedDescription)"
+            status = AppMessage("启动失败：{1}", "\(error.localizedDescription)")
         }
     }
 
@@ -1358,11 +1715,11 @@ final class AppStore: ObservableObject {
 
     func installEmbeddedXQuartz() {
         guard let path = RuntimeManager.resolveEmbeddedXQuartzInstaller() else {
-            statusMessage = "未找到内置 XQuartz 安装包。请重新打包，或确认桌面存在 XQuartz.pkg。"
+            status = AppMessage("未找到内置 XQuartz 安装包。请重新打包，或确认桌面存在 XQuartz.pkg。")
             return
         }
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
-        statusMessage = "已打开 XQuartz 安装包"
+        status = AppMessage("已打开 XQuartz 安装包")
     }
 
     func openRosettaGuide() { RuntimeManager.openRosettaGuide() }
@@ -1372,24 +1729,24 @@ final class AppStore: ObservableObject {
 
     func copyTerminalInstallCommands() {
         let commands = [
-            "# Shiori：Wine 已内置，无需单独安装 Wine",
+            AppLanguage.text("# Shiori：Wine 已内置，无需单独安装 Wine"),
             "",
-            "# 1) Rosetta 2（Apple Silicon 必需/建议）",
+            AppLanguage.text("# 1) Rosetta 2（Apple Silicon 必需/建议）"),
             "/usr/sbin/softwareupdate --install-rosetta --agree-to-license",
             "",
-            "# 2) XQuartz（部分 Wine 场景需要，二选一）",
-            "# 方式 A：使用 App 内置的一键安装按钮（推荐）",
-            "# 方式 B：终端安装",
+            AppLanguage.text("# 2) XQuartz（部分 Wine 场景需要，二选一）"),
+            AppLanguage.text("# 方式 A：使用 App 内置的一键安装按钮（推荐）"),
+            AppLanguage.text("# 方式 B：终端安装"),
             "brew install --cask xquartz",
             "",
-            "# 如未安装 Homebrew，先执行：",
+            AppLanguage.text("# 如未安装 Homebrew，先执行："),
             "/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
         ].joined(separator: "\n")
 
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(commands, forType: .string)
-        statusMessage = "已复制终端安装命令（Rosetta / XQuartz；Wine 已内置）"
+        status = AppMessage("已复制终端安装命令（Rosetta / XQuartz；Wine 已内置）")
     }
 
     func downloadAndOpenWineInstaller() {
@@ -1403,7 +1760,7 @@ final class AppStore: ObservableObject {
     func downloadAndOpenWineSteamInstaller() {
         guard !isDownloadingInstaller else { return }
         isDownloadingInstaller = true
-        downloadStatusText = "正在下载 Wine Steam 安装器..."
+        downloadStatus = AppMessage("正在下载 Wine Steam 安装器...")
 
         Task {
             defer {
@@ -1414,13 +1771,13 @@ final class AppStore: ObservableObject {
                 let installerURL = try await downloadWineSteamInstaller()
                 await MainActor.run {
                     NSWorkspace.shared.open(installerURL)
-                    self.downloadStatusText = "Wine Steam 安装器已下载并打开：\(installerURL.lastPathComponent)"
-                    self.statusMessage = "已打开 Wine Steam 安装器"
+                    self.downloadStatus = AppMessage("Wine Steam 安装器已下载并打开：{1}", "\(installerURL.lastPathComponent)")
+                    self.status = AppMessage("已打开 Wine Steam 安装器")
                 }
             } catch {
                 await MainActor.run {
-                    self.downloadStatusText = "Wine Steam 下载失败：\(error.localizedDescription)"
-                    self.statusMessage = self.downloadStatusText
+                    self.downloadStatus = AppMessage("Wine Steam 下载失败：{1}", "\(error.localizedDescription)")
+                    self.status = self.downloadStatus
                 }
             }
         }
@@ -1429,7 +1786,7 @@ final class AppStore: ObservableObject {
     func downloadAndOpenInstaller(_ kind: RuntimeInstaller.InstallerKind) {
         guard !isDownloadingInstaller else { return }
         isDownloadingInstaller = true
-        downloadStatusText = "正在准备下载 \(kind.displayName) 安装包..."
+        downloadStatus = AppMessage("正在准备下载 {1} 安装包...", "\(kind.displayName)")
         Task {
             defer {
                 Task { @MainActor in self.isDownloadingInstaller = false }
@@ -1437,13 +1794,13 @@ final class AppStore: ObservableObject {
             do {
                 let result = try await RuntimeInstaller.downloadLatestInstaller(kind: kind)
                 await MainActor.run {
-                    self.downloadStatusText = "下载完成并已打开安装包：\(result.downloadedFileURL.lastPathComponent)"
-                    self.statusMessage = "已打开 \(kind.displayName) 安装包"
+                    self.downloadStatus = AppMessage("下载完成并已打开安装包：{1}", "\(result.downloadedFileURL.lastPathComponent)")
+                    self.status = AppMessage("已打开 {1} 安装包", "\(kind.displayName)")
                 }
             } catch {
                 await MainActor.run {
-                    self.downloadStatusText = "\(kind.displayName) 下载失败：\(error.localizedDescription)"
-                    self.statusMessage = self.downloadStatusText
+                    self.downloadStatus = AppMessage("{1} 下载失败：{2}", "\(kind.displayName)", "\(error.localizedDescription)")
+                    self.status = self.downloadStatus
                 }
             }
         }
@@ -1474,22 +1831,22 @@ final class AppStore: ObservableObject {
         }
 
         if result.platform == .switchEmu {
-            let emu = result.emulatorName ?? "模拟器"
+            let emu = result.emulatorName ?? AppLanguage.text("模拟器")
             if result.launchScriptURL != nil {
-                statusMessage = "已识别为 Switch 游戏（将用现成一键脚本启动 · \(emu)）"
+                status = AppMessage("已识别为 Switch 游戏（将用现成一键脚本启动 · {1}）", "\(emu)")
             } else if result.romURL != nil {
-                statusMessage = "已识别为 Switch 游戏（ROM 就绪 · 模拟器：\(emu)）"
+                status = AppMessage("已识别为 Switch 游戏（ROM 就绪 · 模拟器：{1}）", "\(emu)")
             } else {
-                statusMessage = "已识别为 Switch 游戏，但未找到 ROM/模拟器（可手动选择）"
+                status = AppMessage("已识别为 Switch 游戏，但未找到 ROM/模拟器（可手动选择）")
             }
         } else if let blocker = result.antiCheats.first(where: { $0.severity == .blocking }) {
-            statusMessage = "⚠️ 检测到 \(blocker.name)：内核级反作弊，macOS 无法运行此游戏。"
+            status = AppMessage("⚠️ 检测到 {1}：内核级反作弊，macOS 无法运行此游戏。", "\(blocker.name)")
         } else if let limited = result.antiCheats.first {
-            statusMessage = "⚠️ 检测到 \(limited.name)：macOS 上几乎无法运行。"
+            status = AppMessage("⚠️ 检测到 {1}：macOS 上几乎无法运行。", "\(limited.name)")
         } else if let recommended = result.recommendedEXE {
-            statusMessage = "已扫描：推荐主程序 \(recommended.lastPathComponent)"
+            status = AppMessage("已扫描：推荐主程序 {1}", "\(recommended.lastPathComponent)")
         } else {
-            statusMessage = "已扫描文件夹，但未找到可用 EXE（可手动选择）"
+            status = AppMessage("已扫描文件夹，但未找到可用 EXE（可手动选择）")
         }
 
         if !persistAsCurrent { return }
@@ -1706,7 +2063,7 @@ final class AppStore: ObservableObject {
             (
                 steamExecutableURL(in: steamInstallDir(in: appDataDir.appendingPathComponent("steam-prefix", isDirectory: true))),
                 appDataDir.appendingPathComponent("steam-prefix", isDirectory: true),
-                "专用 Steam Prefix（.shiori）"
+                AppLanguage.text("专用 Steam Prefix（.shiori）")
             ),
             (
                 steamExecutableURL(in: steamInstallDir(in: home
@@ -1715,7 +2072,7 @@ final class AppStore: ObservableObject {
                 home
                     .appendingPathComponent(".vnlauncher", isDirectory: true)
                     .appendingPathComponent("steam-prefix", isDirectory: true),
-                "兼容 Steam Prefix（.vnlauncher）"
+                AppLanguage.text("兼容 Steam Prefix（.vnlauncher）")
             ),
             (
                 steamExecutableURL(in: steamInstallDir(in: home
@@ -1724,7 +2081,7 @@ final class AppStore: ObservableObject {
                 home
                     .appendingPathComponent(".vnlauncher-zero", isDirectory: true)
                     .appendingPathComponent("steam-prefix", isDirectory: true),
-                "兼容 Steam Prefix（.vnlauncher-zero）"
+                AppLanguage.text("兼容 Steam Prefix（.vnlauncher-zero）")
             )
         ]
 
@@ -1736,7 +2093,7 @@ final class AppStore: ObservableObject {
             candidates.append((
                 steamExecutableURL(in: steamInstallDir(in: prefix)),
                 prefix,
-                "当前游戏 Prefix"
+                AppLanguage.text("当前游戏 Prefix")
             ))
         }
 
@@ -1782,10 +2139,10 @@ final class AppStore: ObservableObject {
 
         do {
             try process.run()
-            statusMessage = "未检测到 Steam 客户端，已自动启动 Steam 安装器。安装完成后再点一次即可。"
+            status = AppMessage("未检测到 Steam 客户端，已自动启动 Steam 安装器。安装完成后再点一次即可。")
             return true
         } catch {
-            statusMessage = "启动 Steam 安装器失败：\(error.localizedDescription)"
+            status = AppMessage("启动 Steam 安装器失败：{1}", "\(error.localizedDescription)")
             return true
         }
     }
@@ -1823,7 +2180,7 @@ final class AppStore: ObservableObject {
             throw NSError(
                 domain: "WineSteamInstaller",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Steam 安装器下载失败（服务器返回异常）。"]
+                userInfo: [NSLocalizedDescriptionKey: AppLanguage.text("Steam 安装器下载失败（服务器返回异常）。")]
             )
         }
 
@@ -1840,7 +2197,7 @@ final class AppStore: ObservableObject {
         return WineSteamEntryContext(
             steamExePath: possibleSteamExe.path,
             prefixPath: selected.prefixDir,
-            sourceLabel: "当前游戏 Prefix"
+            sourceLabel: AppLanguage.text("当前游戏 Prefix")
         )
     }
 
@@ -1863,8 +2220,8 @@ final class AppStore: ObservableObject {
             defer { finishSteamOperation(lease) }
             lastWineSteamWindowReopenRequestAt = now
             _ = await launchWineSteam(extraArguments: [WineSteamDockReopenPolicy.showMainWindowURL],
-                successMessage: "已通过程序坞请求重新显示 Wine Steam 主窗口。",
-                missingSteamMessage: "未找到当前程序坞图标所属的 Wine Steam。",
+                successMessage: AppMessage("已通过程序坞请求重新显示 Wine Steam 主窗口。"),
+                missingSteamMessage: AppMessage("未找到当前程序坞图标所属的 Wine Steam。"),
                 allowInstallerFallback: false, contextOverride: context)
             return
         }

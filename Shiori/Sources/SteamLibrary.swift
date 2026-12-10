@@ -38,12 +38,12 @@ struct SteamLibraryGame: Identifiable, Hashable, Sendable {
     }
 
     var sizeLabel: String {
-        guard sizeOnDisk > 0 else { return "未知大小" }
+        guard sizeOnDisk > 0 else { return AppLanguage.text("未知大小") }
         return ByteCountFormatter.string(fromByteCount: sizeOnDisk, countStyle: .file)
     }
 
     var sourceLabel: String {
-        if isPreloadOnly { return "本地预填充" }
+        if isPreloadOnly { return AppLanguage.text("本地预填充") }
         return source.title
     }
 }
@@ -167,39 +167,39 @@ struct SteamInstallStatus: Hashable, Sendable {
 
     var activityLabel: String {
         if isLaunchReady {
-            return "已安装"
+            return AppLanguage.text("已安装")
         }
         if isPendingPrefillValidation {
-            return "等待 Steam 校验"
+            return AppLanguage.text("等待 Steam 校验")
         }
         if bytesToDownload > 0, bytesDownloaded < bytesToDownload {
-            return "下载/发现文件"
+            return AppLanguage.text("下载/发现文件")
         }
         if bytesToStage > 0, bytesStaged < bytesToStage {
-            return "校验/写入"
+            return AppLanguage.text("校验/写入")
         }
         if hasDownloadingDir || hasTempDir {
-            return "下载/校验中"
+            return AppLanguage.text("下载/校验中")
         }
         if manifestPath.isEmpty {
-            return "等待安装/验证"
+            return AppLanguage.text("等待安装/验证")
         }
-        return stateFlags.isEmpty ? "未知状态" : "Steam 状态 \(stateFlags)"
+        return stateFlags.isEmpty ? AppLanguage.text("未知状态") : AppLanguage.text("Steam 状态 {1}", "\(stateFlags)")
     }
 
     var detailLabel: String {
         var parts = [activityLabel]
         if bytesToDownload > 0 {
-            parts.append("下载 \(byteLabel(bytesDownloaded))/\(byteLabel(bytesToDownload))")
+            parts.append(AppLanguage.text("下载 {1}/{2}", "\(byteLabel(bytesDownloaded))", "\(byteLabel(bytesToDownload))"))
         }
         if bytesToStage > 0 {
-            parts.append("写入 \(byteLabel(bytesStaged))/\(byteLabel(bytesToStage))")
+            parts.append(AppLanguage.text("写入 {1}/{2}", "\(byteLabel(bytesStaged))", "\(byteLabel(bytesToStage))"))
         }
         if hasDownloadingDir {
-            parts.append("downloading \(byteLabel(downloadingSize))")
+            parts.append(AppLanguage.text("downloading {1}", "\(byteLabel(downloadingSize))"))
         }
         if hasTempDir, tempSize > 0 {
-            parts.append("temp \(byteLabel(tempSize))")
+            parts.append(AppLanguage.text("temp {1}", "\(byteLabel(tempSize))"))
         }
         return parts.joined(separator: " · ")
     }
@@ -208,37 +208,37 @@ struct SteamInstallStatus: Hashable, Sendable {
         // Steam 已给出完整安装状态时，预填充只是历史来源，不再是当前状态。
         // 即使 Steam 留下 downloading/temp 目录，也不继续显示“已预填充”黄字。
         guard let prefillMetadata, !isLaunchReady else { return nil }
-        var parts = ["Shiori 已预填充 \(prefillMetadata.copiedSizeLabel)"]
+        var parts = [AppLanguage.text("Shiori 已预填充 {1}", "\(prefillMetadata.copiedSizeLabel)")]
         if manifestPath.isEmpty {
-            parts.append("等待在 Wine Steam 安装窗口确认")
+            parts.append(AppLanguage.text("等待在 Wine Steam 安装窗口确认"))
         } else if isPendingPrefillValidation {
-            parts.append("已写入 Wine manifest，等待 Steam 验证")
+            parts.append(AppLanguage.text("已写入 Wine manifest，等待 Steam 验证"))
         }
         if !installDir.isEmpty, installDir.caseInsensitiveCompare(prefillMetadata.installDir) != .orderedSame {
-            parts.append("目录不一致：预填充在 \(prefillMetadata.installDir)，Steam 使用 \(installDir)")
+            parts.append(AppLanguage.text("目录不一致：预填充在 {1}，Steam 使用 {2}", "\(prefillMetadata.installDir)", "\(installDir)"))
         }
         if bytesToDownload > 0 {
             let remaining = max(bytesToDownload - bytesDownloaded, 0)
-            parts.append("Steam 仍需下载 \(byteLabel(remaining))/\(byteLabel(bytesToDownload))")
+            parts.append(AppLanguage.text("Steam 仍需下载 {1}/{2}", "\(byteLabel(remaining))", "\(byteLabel(bytesToDownload))"))
         }
         if didCompleteLargeSteamDownloadAfterPrefill {
-            parts.append("Steam 已完成大额下载，这次不能视为预填充复用成功")
+            parts.append(AppLanguage.text("Steam 已完成大额下载，这次不能视为预填充复用成功"))
         }
         if bytesToDownload > 0, prefillMetadata.copiedBytes > 0 {
             let ratio = Double(bytesToDownload) / Double(prefillMetadata.copiedBytes)
             if ratio >= 0.9, bytesDownloaded < bytesToDownload {
-                parts.append("复用率可能偏低，建议暂停并用 Shiori 删除后重新预填充")
+                parts.append(AppLanguage.text("复用率可能偏低，建议暂停并用 Shiori 删除后重新预填充"))
             } else if ratio <= 0.35 {
-                parts.append("预填充可能有效")
+                parts.append(AppLanguage.text("预填充可能有效"))
             }
         }
         if hasDownloadingDir,
            sizeOnDisk > 0,
            prefillMetadata.copiedBytes > 0,
            Double(sizeOnDisk) / Double(prefillMetadata.copiedBytes) <= 0.5 {
-            parts.append("安装目录小于预填充，可能被 Steam 重新 staging")
+            parts.append(AppLanguage.text("安装目录小于预填充，可能被 Steam 重新 staging"))
         }
-        parts.append("以 Windows manifest 校验为准")
+        parts.append(AppLanguage.text("以 Windows manifest 校验为准"))
         return parts.joined(separator: " · ")
     }
 
@@ -484,14 +484,14 @@ enum SteamLibraryManager {
             protectedRoots: protectedRoots, allowedRoots: allowedRoots, fileManager: fm)
         let wineSteamappsURL = safety.steamappsURL
         try safety.validateComponent(sourceGame.appID, label: "AppID", allowEmpty: true, numeric: true)
-        try safety.validateComponent(sourceGame.installDir, label: "安装目录")
+        try safety.validateComponent(sourceGame.installDir, label: AppLanguage.text("安装目录"))
         let sourceURL = URL(fileURLWithPath: sourceGame.installPath, isDirectory: true)
         let commonURL = wineSteamappsURL.appendingPathComponent("common", isDirectory: true)
         let targetURL = commonURL.appendingPathComponent(sourceGame.installDir, isDirectory: true)
         let resolvedSource = SteamLibraryPathSafety.canonical(sourceURL)
         guard !SteamLibraryPathSafety.contains(resolvedSource, in: targetURL),
               !SteamLibraryPathSafety.contains(targetURL, in: resolvedSource) else {
-            throw SteamLibraryPathSafety.error("源目录与目标目录重叠，已拒绝预填充。")
+            throw SteamLibraryPathSafety.error(AppLanguage.text("源目录与目标目录重叠，已拒绝预填充。"))
         }
         try safety.validate(targetURL)
         try safety.validate(prefillMetadataDirectory(in: wineSteamappsURL))
@@ -506,7 +506,7 @@ enum SteamLibraryManager {
                 throw NSError(
                     domain: "ShioriSteamPrefill",
                     code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "Wine Steam 已存在该 AppID 的安装清单。请先在 Shiori 的 Wine Steam 游戏列表中删除旧安装/下载任务，再重新预填充。"]
+                    userInfo: [NSLocalizedDescriptionKey: AppLanguage.text("Wine Steam 已存在该 AppID 的安装清单。请先在 Shiori 的 Wine Steam 游戏列表中删除旧安装/下载任务，再重新预填充。")]
                 )
             }
             // Every write/remove path is checked before touching download state.
@@ -554,7 +554,7 @@ enum SteamLibraryManager {
             throw NSError(
                 domain: "ShioriSteamPrefill",
                 code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Wine Steam 目标路径已存在且不是文件夹：\(targetURL.path)"]
+                userInfo: [NSLocalizedDescriptionKey: AppLanguage.text("Wine Steam 目标路径已存在且不是文件夹：{1}", "\(targetURL.path)")]
             )
         }
         if directoryIsEmpty(targetURL, fileManager: fm) {
@@ -571,7 +571,7 @@ enum SteamLibraryManager {
             throw NSError(
                 domain: "ShioriSteamPrefill",
                 code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Wine Steam 已存在同名目录，但不是 Shiori 可确认的同 AppID 预填充。请先在 Wine Steam 游戏列表中删除该目录，再重新预填充。"]
+                userInfo: [NSLocalizedDescriptionKey: AppLanguage.text("Wine Steam 已存在同名目录，但不是 Shiori 可确认的同 AppID 预填充。请先在 Wine Steam 游戏列表中删除该目录，再重新预填充。")]
             )
         }
 
@@ -582,13 +582,13 @@ enum SteamLibraryManager {
                                protectedRoots: [URL]? = nil, allowedRoots: [URL]? = nil,
                                fileManager fm: FileManager = .default) throws {
         guard game.source == .wine, !game.steamappsPath.isEmpty else {
-            throw SteamLibraryPathSafety.error("只允许删除获准 Wine Steam 库中的游戏。")
+            throw SteamLibraryPathSafety.error(AppLanguage.text("只允许删除获准 Wine Steam 库中的游戏。"))
         }
         let safety = try mutationSafety(steamappsURL: URL(fileURLWithPath: game.steamappsPath),
             protectedRoots: protectedRoots, allowedRoots: allowedRoots, fileManager: fm)
         let steamappsURL = safety.steamappsURL
         try safety.validateComponent(game.appID, label: "AppID", allowEmpty: true, numeric: true)
-        try safety.validateComponent(game.installDir, label: "安装目录")
+        try safety.validateComponent(game.installDir, label: AppLanguage.text("安装目录"))
         var targets: [URL] = []
         if !game.installPath.isEmpty {
             let install = steamappsURL.appendingPathComponent("common").appendingPathComponent(game.installDir)
@@ -598,7 +598,7 @@ enum SteamLibraryManager {
         var manifestText: String?
         if !game.manifestPath.isEmpty {
             guard !game.appID.isEmpty else {
-                throw SteamLibraryPathSafety.error("清单记录缺少 AppID，已拒绝删除。")
+                throw SteamLibraryPathSafety.error(AppLanguage.text("清单记录缺少 AppID，已拒绝删除。"))
             }
             let manifest = steamappsURL.appendingPathComponent("appmanifest_\(game.appID).acf")
             try safety.validateRecordedPath(game.manifestPath, expected: manifest)

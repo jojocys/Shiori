@@ -52,7 +52,7 @@ struct SteamLibraryPathSafety: Sendable {
         self.steamappsURL = Self.canonical(steamappsURL)
         self.protectedRoots = protectedRoots.map(Self.canonical)
         guard allowedRoots.contains(where: { Self.canonical($0).path == self.steamappsURL.path }) else {
-            throw Self.error("该路径不是获准管理的 Wine Steam 库：\(steamappsURL.path)")
+            throw Self.error(AppLanguage.text("该路径不是获准管理的 Wine Steam 库：{1}", "\(steamappsURL.path)"))
         }
         try rejectProtected(self.steamappsURL)
     }
@@ -61,7 +61,7 @@ struct SteamLibraryPathSafety: Sendable {
         guard (allowEmpty && value.isEmpty) || (!value.isEmpty && value != "." && value != ".."
             && !value.contains("/") && !value.contains("\\") && !value.contains("\0")
             && (!numeric || value.allSatisfy({ $0.isASCII && $0.isNumber }))) else {
-            throw Self.error("无效的 \(label)，已拒绝文件操作。")
+            throw Self.error(AppLanguage.text("无效的 {1}，已拒绝文件操作。", "\(label)"))
         }
     }
 
@@ -73,14 +73,14 @@ struct SteamLibraryPathSafety: Sendable {
             : steamappsURL
         guard Self.contains(normalized, in: boundary), Self.contains(resolved, in: boundary),
               normalized.path == resolved.path else {
-            throw Self.error("路径或符号链接越出获准目标，已拒绝文件操作：\(target.path)")
+            throw Self.error(AppLanguage.text("路径或符号链接越出获准目标，已拒绝文件操作：{1}", "\(target.path)"))
         }
         try rejectProtected(resolved)
     }
 
     func validateRecordedPath(_ path: String, expected: URL) throws {
         guard Self.canonical(URL(fileURLWithPath: path)).path == Self.canonical(expected).path else {
-            throw Self.error("游戏记录中的路径与库内目标不一致，已拒绝文件操作：\(path)")
+            throw Self.error(AppLanguage.text("游戏记录中的路径与库内目标不一致，已拒绝文件操作：{1}", "\(path)"))
         }
         // Validate the recorded spelling as well, so a link alias cannot hide an
         // unexpected intermediate directory even when the destination agrees.
@@ -91,7 +91,7 @@ struct SteamLibraryPathSafety: Sendable {
         guard !protectedRoots.contains(where: {
             Self.contains(target, in: $0) || Self.contains($0, in: target)
         }) else {
-            throw Self.error("该路径涉及 Mac Steam 原生库，已拒绝文件操作：\(target.path)")
+            throw Self.error(AppLanguage.text("该路径涉及 Mac Steam 原生库，已拒绝文件操作：{1}", "\(target.path)"))
         }
     }
 

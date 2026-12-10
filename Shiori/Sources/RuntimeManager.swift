@@ -15,39 +15,39 @@ enum RuntimeManager {
 
         if wineBinary.isEmpty {
             items.append(RuntimeCheckItem(
-                title: "Wine 引擎",
-                detail: "未检测到 Wine。请使用内置 Wine 版本打包的 App，或手动指定 Wine。",
+                title: AppLanguage.text("Wine 引擎"),
+                detail: AppLanguage.text("未检测到 Wine。请使用内置 Wine 版本打包的 App，或手动指定 Wine。"),
                 state: .missing
             ))
         } else {
             let state: RuntimeCheckItem.State = bundledWine ? .bundled : (gatekeeperBlocked ? .blocked : .ok)
-            let sourceLabel = bundledWine ? "（内置 Wine）" : "（系统/手动 Wine）"
+            let sourceLabel = bundledWine ? AppLanguage.text("（内置 Wine）") : AppLanguage.text("（系统/手动 Wine）")
             items.append(RuntimeCheckItem(
-                title: "Wine 引擎",
-                detail: "已检测到 Wine 执行文件 \(sourceLabel)\n\(wineBinary)",
+                title: AppLanguage.text("Wine 引擎"),
+                detail: AppLanguage.text("已检测到 Wine 执行文件 {1}\n{2}", "\(sourceLabel)", "\(wineBinary)"),
                 state: state
             ))
         }
 
         items.append(RuntimeCheckItem(
-            title: "Rosetta 2 (Apple Silicon 建议)",
-            detail: rosettaInstalled ? "已检测到 Rosetta 相关组件" : "未检测到 Rosetta。部分 Wine/游戏需要它。",
+            title: AppLanguage.text("Rosetta 2 (Apple Silicon 建议)"),
+            detail: rosettaInstalled ? AppLanguage.text("已检测到 Rosetta 相关组件") : AppLanguage.text("未检测到 Rosetta。部分 Wine/游戏需要它。"),
             state: rosettaInstalled ? .ok : .warning
         ))
 
         items.append(RuntimeCheckItem(
-            title: "XQuartz (部分 Wine 场景需要)",
-            detail: xquartzInstalled ? "已检测到 XQuartz\n\(xquartzApp)" : "未检测到 XQuartz。部分图形环境可能需要。",
+            title: AppLanguage.text("XQuartz (部分 Wine 场景需要)"),
+            detail: xquartzInstalled ? AppLanguage.text("已检测到 XQuartz\n{1}", "\(xquartzApp)") : AppLanguage.text("未检测到 XQuartz。部分图形环境可能需要。"),
             state: xquartzInstalled ? .ok : .warning
         ))
 
         items.append(RuntimeCheckItem(
-            title: "macOS 安全拦截 (Gatekeeper)",
+            title: AppLanguage.text("macOS 安全拦截 (Gatekeeper)"),
             detail: gatekeeperBlocked
                 ? (bundledWine
-                    ? "检测到内置 Wine/主 App 可能带隔离标记。首次运行请打开“隐私与安全性”并允许。"
-                    : "检测到 Wine.app 可能带隔离标记。先打开系统设置 -> 隐私与安全性 -> 允许。")
-                : "未发现明显拦截标记（首次运行仍可能提示）。",
+                    ? AppLanguage.text("检测到内置 Wine/主 App 可能带隔离标记。首次运行请打开“隐私与安全性”并允许。")
+                    : AppLanguage.text("检测到 Wine.app 可能带隔离标记。先打开系统设置 -> 隐私与安全性 -> 允许。"))
+                : AppLanguage.text("未发现明显拦截标记（首次运行仍可能提示）。"),
             state: gatekeeperBlocked ? .blocked : .ok
         ))
 

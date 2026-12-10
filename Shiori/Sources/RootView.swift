@@ -35,27 +35,11 @@ enum AppearancePreference: String, CaseIterable, Identifiable {
     }
 }
 
-/// 界面语言偏好。默认使用中文，并随用户选择持久化。
-enum AppLanguage: String, CaseIterable, Identifiable {
-    case simplifiedChinese = "zh-Hans"
-    case english = "en"
-
-    var id: String { rawValue }
-
-    var title: LocalizedStringKey {
-        switch self {
-        case .simplifiedChinese: return "简体中文"
-        case .english: return "English"
-        }
-    }
-
-    var locale: Locale { Locale(identifier: rawValue) }
-}
-
 /// 侧栏顶层入口：Shiori 主页（配置选择）/ Wine Steam / 单个游戏。
 enum SidebarItem: Hashable {
     case home
     case steam
+    case settings
     case game(UUID)
 }
 
@@ -103,11 +87,11 @@ private struct UpdateToolbarButton: View {
     private var title: String? {
         switch state {
         case .available(let version):
-            return language == .english ? "Version \(version)" : "新版本 \(version)"
+            return language.formatted("新版本 {1}", [version])
         case .downloading:
-            return language == .english ? "Downloading…" : "下载中"
+            return language.localized("下载中")
         case .downloaded:
-            return language == .english ? "Restart to Update" : "重启以更新"
+            return language.localized("重启以更新")
         case .idle, .checking, .upToDate, .hidden, .failed:
             return nil
         }
@@ -115,14 +99,14 @@ private struct UpdateToolbarButton: View {
 
     private var helpText: String {
         switch state {
-        case .idle: return language == .english ? "Check for Updates" : "检查更新"
-        case .checking: return language == .english ? "Checking for updates" : "正在检查更新"
-        case .upToDate: return language == .english ? "Up to date" : "已是最新版本"
+        case .idle: return language.localized("检查更新")
+        case .checking: return language.localized("正在检查更新")
+        case .upToDate: return language.localized("已是最新版本")
         case .available:
-            return language == .english ? "Open update details" : "打开更新详情"
-        case .downloading: return language == .english ? "Downloading update" : "正在下载更新"
-        case .downloaded: return language == .english ? "Restart to Update" : "重启以更新"
-        case .failed: return language == .english ? "Unable to check. Click to retry." : "暂时无法检查更新，点按重试"
+            return language.localized("打开更新详情")
+        case .downloading: return language.localized("正在下载更新")
+        case .downloaded: return language.localized("重启以更新")
+        case .failed: return language.localized("暂时无法检查更新，点按重试")
         case .hidden: return ""
         }
     }
@@ -276,9 +260,7 @@ private struct UpdateToolbarToastView: View {
 
     var body: some View {
         Label(
-            toast.kind == .upToDate
-                ? (language == .english ? "You're up to date" : "已是最新版本")
-                : (language == .english ? "Unable to check for updates" : "暂时无法检查更新"),
+            language.localized(toast.kind == .upToDate ? "已是最新版本" : "暂时无法检查更新"),
             systemImage: toast.kind == .upToDate ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
         )
         .font(.system(size: 13, weight: .medium))
@@ -295,7 +277,7 @@ struct RootView: View {
     @ObservedObject var updater: ShioriUpdater
 
     @AppStorage("ui.appearance") private var appearanceRaw = AppearancePreference.system.rawValue
-    @AppStorage("ui.language") private var languageRaw = AppLanguage.simplifiedChinese.rawValue
+    @AppStorage(AppLanguage.preferenceKey) private var languageRaw = AppLanguage.defaultLanguage.rawValue
     @AppStorage("icon.onlineFetch") private var onlineFetchIcons = true
     @State private var sidebarSelection: SidebarItem?
     @State private var gameSection: GameSection = .setup
@@ -306,25 +288,33 @@ struct RootView: View {
     @State private var sidebarWidth: CGFloat = 264
     @State private var nameDraft = GameNameDraft()
     @FocusState private var isNameFieldFocused: Bool
-    private let steamRefreshTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+    private let steamRefreshTimer = Timer.publish(every: SteamRefreshSchedule.tick, tolerance: 1,
+                                                  on: .main, in: .common).autoconnect()
+
+    /// Background scans only while the library is on screen: none when every
+    /// Shiori window is hidden, covered (e.g. by a full-screen game) or
+    /// minimised, and less often while another app is frontmost.
+    private func refreshSteamLibrariesIfDue() {
+        guard sidebarSelection == .home || sidebarSelection == .steam else { return }
+        let isWindowVisible = NSApp.windows.contains {
+            $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
+        }
+        store.refreshSteamLibrariesIfDue(isAppActive: NSApp.isActive, isWindowVisible: isWindowVisible)
+    }
 
     private var appearance: AppearancePreference {
         AppearancePreference(rawValue: appearanceRaw) ?? .system
     }
 
     private var language: AppLanguage {
-        AppLanguage(rawValue: languageRaw) ?? .simplifiedChinese
+        AppLanguage(rawValue: languageRaw) ?? .defaultLanguage
     }
 
     /// 将运行时 String（状态、三元表达式和复用组件参数）按当前界面语言查表。
     /// SwiftUI 的字符串字面量由 locale 环境自动处理，这里补足无法自动推断为
     /// LocalizedStringKey 的文本。
-    private func localized(_ key: String) -> String {
-        guard language == .english,
-              let path = Bundle.main.path(forResource: "en", ofType: "lproj"),
-              let bundle = Bundle(path: path)
-        else { return key }
-        return NSLocalizedString(key, bundle: bundle, value: key, comment: "")
+    private func localized(_ key: String, _ arguments: String...) -> String {
+        language.formatted(key, arguments)
     }
 
     /// 侧栏图标宽度随侧栏宽度等比例缩放（拖宽侧栏 → 图标变大）。1:1 正方 + 填充裁切。
@@ -341,7 +331,6 @@ struct RootView: View {
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 1120, minHeight: 720)
         .preferredColorScheme(appearance.colorScheme)
-        .environment(\.locale, language.locale)
         .toolbar { toolbarContent }
         .overlay(alignment: .topTrailing) {
             if let toast = updater.toolbarToast {
@@ -370,7 +359,7 @@ struct RootView: View {
             Button("取消", role: .cancel) { pendingWineSteamDelete = nil }
         } message: {
             if let game = pendingWineSteamDelete {
-                Text("将删除 \(game.name) 的 Wine Steam manifest、安装目录、下载缓存和对应创意工坊内容。Mac Steam 原文件不会被删除。")
+                Text(localized("将删除 {1} 的 Wine Steam manifest、安装目录、下载缓存和对应创意工坊内容。Mac Steam 原文件不会被删除。", "\(game.name)"))
             }
         }
         .confirmationDialog("删除 Wine 侧并重新预填充？", isPresented: macSteamReimportBinding, titleVisibility: .visible) {
@@ -384,7 +373,7 @@ struct RootView: View {
             Button("取消", role: .cancel) { pendingMacSteamReimport = nil }
         } message: {
             if let game = pendingMacSteamReimport {
-                Text("会先结束 Wine Steam，删除 \(game.name) 在 Wine Steam 里的 manifest、安装目录、下载缓存和相关缓存，然后只从 Mac Steam 本地复制可复用文件。Mac Steam 原文件不会被删除。")
+                Text(localized("会先结束 Wine Steam，删除 {1} 在 Wine Steam 里的 manifest、安装目录、下载缓存和相关缓存，然后只从 Mac Steam 本地复制可复用文件。Mac Steam 原文件不会被删除。", "\(game.name)"))
             }
         }
         .sheet(item: $coverPreviewGame) { game in
@@ -392,7 +381,7 @@ struct RootView: View {
         }
         .onAppear(perform: syncInitialSelection)
         .onChange(of: sidebarSelection) { selection in
-            if selection == .home || selection == .steam {
+            if selection == .home || selection == .steam || selection == .settings {
                 store.refreshSteamLibraries()
             }
         }
@@ -412,13 +401,19 @@ struct RootView: View {
             }
         }
         .onReceive(steamRefreshTimer) { _ in
-            if sidebarSelection == .home || sidebarSelection == .steam {
-                store.refreshSteamLibraries()
-            }
+            refreshSteamLibrariesIfDue()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshSteamLibrariesIfDue()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             commitNameDraft()
         }
+        .onChange(of: languageRaw) { _ in
+            store.refreshRuntimeStatus()
+            store.refreshLocalizedCompatibilityStatus()
+        }
+        .environment(\.locale, language.locale)
     }
 
     // MARK: Toolbar
@@ -446,7 +441,7 @@ struct RootView: View {
             Menu {
                 Picker("语言", selection: $languageRaw) {
                     ForEach(AppLanguage.allCases) { language in
-                        Text(language.title).tag(language.rawValue)
+                        Text(language.menuTitle).tag(language.rawValue)
                     }
                 }
                 .pickerStyle(.inline)
@@ -514,7 +509,7 @@ struct RootView: View {
                     Text(AppInfo.name)
                         .font(.headline)
                         .foregroundStyle(.primary)
-                    Text(AppInfo.subtitle)
+                    Text(localized(AppInfo.subtitle))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -547,7 +542,7 @@ struct RootView: View {
                     .font(.headline)
                 Text(localized(store.wineSteamGames.isEmpty
                      ? "独立客户端入口"
-                     : "\(store.wineSteamGames.count) 个游戏 · 独立入口"))
+                     : localized("{1} 个游戏 · 独立入口", "\(store.wineSteamGames.count)")))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -562,7 +557,7 @@ struct RootView: View {
                 Text(game.name)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
-                Text(game.displaySubtitle)
+                Text(localized(game.displaySubtitle))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -587,12 +582,15 @@ struct RootView: View {
             .controlSize(.large)
 
             HStack {
-                Text(language == .english
-                     ? "\(store.games.count) configurations · v\(AppInfo.version)"
-                     : "共 \(store.games.count) 个配置 · v\(AppInfo.version)")
+                Text(localized("共 {1} 个配置 · v{2}", "\(store.games.count)", AppInfo.version))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button("设置") {
+                    sidebarSelection = .settings
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
                 Button("刷新") {
                     refreshAllUserData()
                 }
@@ -622,6 +620,8 @@ struct RootView: View {
             homeDetail
         case .steam:
             steamDetail
+        case .settings:
+            SettingsView(store: store)
         case .game:
             gameDetail
         case .none:
@@ -793,7 +793,7 @@ struct RootView: View {
                             .font(.headline)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text(game.displaySubtitle)
+                        Text(localized(game.displaySubtitle))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -963,12 +963,12 @@ struct RootView: View {
                             .foregroundStyle(.secondary)
                         Picker("启动语言", selection: launchLanguageBinding) {
                             ForEach(LaunchLanguageMode.allCases) { mode in
-                                Text(mode.title).tag(mode)
+                                Text(localized(mode.title)).tag(mode)
                             }
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 220)
+                        .fixedSize(horizontal: true, vertical: false)
                         .disabled(game == nil)
                     }
                     .padding(.top, 2)
@@ -1086,7 +1086,7 @@ struct RootView: View {
                     labeledField("当前目录") {
                         Text(store.selectedGame?.gameFolderPath.isEmpty == false
                              ? (store.selectedGame?.gameFolderPath ?? "")
-                             : "尚未选择")
+                             : localized("尚未选择"))
                             .font(.system(.callout, design: .monospaced))
                             .foregroundStyle(.primary)
                             .textSelection(.enabled)
@@ -1106,9 +1106,9 @@ struct RootView: View {
                                 .help("点击查看大图")
                             }
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(store.selectedGameHasCustomIcon
+                                Text(localized(store.selectedGameHasCustomIcon
                                      ? "使用自定义图标"
-                                     : "自动：在线封面(Steam/VNDB) → EXE 内嵌图标 → 目录图片 → 默认符号")
+                                     : "自动：在线封面(Steam/VNDB) → EXE 内嵌图标 → 目录图片 → 默认符号"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1225,7 +1225,7 @@ struct RootView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(candidate.exeURL.lastPathComponent)
                     .font(.body.weight(.medium))
-                Text(candidate.reason)
+                Text(localized(candidate.reason))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text(candidate.exeURL.path)
@@ -1265,14 +1265,14 @@ struct RootView: View {
                     HStack(spacing: 8) {
                         Text(hit.name)
                             .font(.callout.weight(.semibold))
-                        Text(hit.severity.headline)
+                        Text(localized(hit.severity.headline))
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(Capsule().fill((hit.severity == .blocking ? Color.red : Color.orange).opacity(0.18)))
                             .foregroundStyle(hit.severity == .blocking ? Color.red : Color.orange)
                     }
-                    Text(hit.advice)
+                    Text(localized(hit.advice))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1380,7 +1380,7 @@ struct RootView: View {
                               : "textformat")
                             .foregroundStyle(store.selectedGameHasFontCompatibilityRepair ? Color.green : Color.secondary)
                             .padding(.top, 2)
-                        Text(store.fontCompatibilityStatusText)
+                        Text(localized(store.fontCompatibilityStatusText))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1428,7 +1428,7 @@ struct RootView: View {
             || !((game?.launchScriptPath.isEmpty ?? true))
         let emuDetail: String
         if let b = bundled {
-            emuDetail = "内置模拟器：\(b.deletingPathExtension().lastPathComponent)"
+            emuDetail = localized("内置模拟器：{1}", "\(b.deletingPathExtension().lastPathComponent)")
         } else if let s = game?.launchScriptPath, !s.isEmpty {
             emuDetail = "复刻启动脚本：" + (s as NSString).lastPathComponent
         } else if let e = game?.emulatorAppPath, !e.isEmpty {
@@ -1484,15 +1484,15 @@ struct RootView: View {
                 .frame(width: 12, height: 12)
                 .padding(.top, 4)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.body.weight(.medium))
-                Text(detail)
+                Text(localized(title)).font(.body.weight(.medium))
+                Text(localized(detail))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                     .truncationMode(.middle)
             }
             Spacer(minLength: 8)
-            Button(button, action: action).controlSize(.small)
+            Button(localized(button), action: action).controlSize(.small)
         }
         .padding(12)
         .background(
@@ -1507,7 +1507,7 @@ struct RootView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.top, 2)
-            Text(text)
+            Text(localized(text))
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1529,7 +1529,7 @@ struct RootView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Text(item.state.label)
+            Text(localized(item.state.label))
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(color(for: item.state))
         }
@@ -1541,6 +1541,31 @@ struct RootView: View {
     }
 
     // MARK: Steam detail（与「我的游戏」同级的主入口）
+
+    private var wineSteamCompatNotice: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "wand.and.stars")
+                .font(.title2)
+                .foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("已启用 Wine Steam 兼容层")
+                    .font(.headline)
+                Text("启动 Wine Steam 前，Shiori 会自动补齐运行库加载顺序、D3D10/11 图形转换和视频解码设置，让更多游戏直接运行。可在设置页查看每项的作用和影响，也可以一键还原。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            VStack(spacing: 6) {
+                Button("查看设置") { sidebarSelection = .settings }
+                    .buttonStyle(.borderedProminent)
+                Button("知道了") { store.hasSeenWineSteamCompatNotice = true }
+                    .buttonStyle(.borderless)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.accentColor.opacity(0.1)))
+    }
 
     private var steamDetail: some View {
         VStack(spacing: 0) {
@@ -1580,6 +1605,9 @@ struct RootView: View {
 
             ScrollView {
                 VStack(spacing: 18) {
+                    if !store.hasSeenWineSteamCompatNotice {
+                        wineSteamCompatNotice
+                    }
                     card {
                         VStack(alignment: .leading, spacing: 12) {
                             sectionTitle("客户端管理", subtitle: nil)
@@ -1610,8 +1638,8 @@ struct RootView: View {
                                 .disabled(store.isSteamFileMutationInProgress)
                             }
 
-                            if !store.downloadStatusText.isEmpty {
-                                Text(store.downloadStatusText)
+                            if !store.downloadStatus.isEmpty {
+                                Text(store.downloadStatus.localized(in: language))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1620,9 +1648,7 @@ struct RootView: View {
                             Divider()
 
                             Label {
-                                Text(language == .english
-                                     ? "The Steam client and its interface helpers share one Dock entry within the same Prefix; games keep their own icons. Restart previously running Wine Steam processes to apply this behavior. After closing the main window, click its Dock entry or use Show Steam Window above to reopen it."
-                                     : "同一个 Prefix 中的 Steam 客户端与界面辅助进程共用一个程序坞入口，游戏保留各自图标。已在后台运行的旧 Wine Steam 进程需退出并重新启动后生效。关掉主窗口后，可点击对应程序坞入口或上方的「唤起 Steam 窗口」重新打开。")
+                                Text(localized("同一个 Prefix 中的 Steam 客户端与界面辅助进程共用一个程序坞入口，游戏保留各自图标。已在后台运行的旧 Wine Steam 进程需退出并重新启动后生效。关掉主窗口后，可点击对应程序坞入口或上方的「唤起 Steam 窗口」重新打开。"))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1759,7 +1785,7 @@ struct RootView: View {
                         steamPill("已预填充", color: .orange)
                     }
                 }
-                Text("AppID \(game.appID) · \(game.installDir)")
+                Text(localized("AppID {1} · {2}", "\(game.appID)", "\(game.installDir)"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1837,7 +1863,7 @@ struct RootView: View {
                     steamPill(game.sourceLabel, color: game.isPreloadOnly ? .orange : .green)
                     steamPill(game.sizeLabel, color: .secondary)
                 }
-                Text(game.appID.isEmpty ? game.installDir : "AppID \(game.appID) · \(game.installDir)")
+                Text(game.appID.isEmpty ? game.installDir : localized("AppID {1} · {2}", "\(game.appID)", "\(game.installDir)"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -1958,7 +1984,7 @@ struct RootView: View {
             Image(systemName: "info.circle")
                 .foregroundStyle(.secondary)
                 .font(.caption)
-            Text(localized(store.statusMessage))
+            Text(store.status.localized(in: language))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
@@ -2008,7 +2034,7 @@ struct RootView: View {
     }
 
     private func enginePill(_ text: String) -> some View {
-        Text(text)
+        Text(localized(text))
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
@@ -2031,9 +2057,9 @@ struct RootView: View {
 
     private func statBadge(_ title: String, _ value: String) -> some View {
         HStack(spacing: 6) {
-            Text(title)
+            Text(localized(title))
                 .foregroundStyle(.secondary)
-            Text(value)
+            Text(localized(value))
                 .fontWeight(.semibold)
         }
         .font(.caption)
@@ -2044,11 +2070,11 @@ struct RootView: View {
 
     private func pathRow<Trailing: View>(title: String, value: String, @ViewBuilder trailing: () -> Trailing) -> some View {
         HStack(spacing: 10) {
-            Text(title)
+            Text(localized(title))
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.secondary)
                 .frame(width: 92, alignment: .leading)
-            Text(value.isEmpty ? "尚未设置" : value)
+            Text(value.isEmpty ? localized("尚未设置") : value)
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.primary)
                 .lineLimit(1)

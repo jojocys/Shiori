@@ -10,11 +10,11 @@ enum SwitchRuntimeImportError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidKeys: return "prod.keys 必须是可读取的非空文件。"
-        case .keysCopyMismatch: return "prod.keys 复制校验失败，原有文件已保留。"
-        case .invalidFirmware: return "固件目录中没有可导入的非空 .nca 文件或目录。"
-        case .firmwareCopyMismatch: return "固件复制校验失败，原有固件已保留。"
-        case .firmwareScanLimit: return "固件目录包含过多条目，请选择仅包含固件的文件夹。"
+        case .invalidKeys: return AppLanguage.text("prod.keys 必须是可读取的非空文件。")
+        case .keysCopyMismatch: return AppLanguage.text("prod.keys 复制校验失败，原有文件已保留。")
+        case .invalidFirmware: return AppLanguage.text("固件目录中没有可导入的非空 .nca 文件或目录。")
+        case .firmwareCopyMismatch: return AppLanguage.text("固件复制校验失败，原有固件已保留。")
+        case .firmwareScanLimit: return AppLanguage.text("固件目录包含过多条目，请选择仅包含固件的文件夹。")
         }
     }
 }

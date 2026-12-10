@@ -56,6 +56,7 @@ def source_digest():
     for directory in ("Sources", "Native", "scripts", "config", "Resources"):
         paths += [p for p in (ROOT / directory).rglob("*") if p.is_file() and p.suffix in (".swift", ".m", ".c", ".sh", ".py", ".json", ".txt", ".strings")]
     paths += [p for p in (ROOT / "assets").glob("*") if p.suffix.lower() in (".png", ".svg", ".jpg", ".jpeg")]
+    paths += [p for p in (ROOT / "runtime-overlay").rglob("*") if p.is_file() and p.suffix in (".json", ".patch")]
     version = json.loads((ROOT / "version.json").read_text())["version"]
     notes = REPO_ROOT / f"Shiori-{version}-变更说明.md"
     paths.append(notes)
@@ -84,7 +85,77 @@ def tree_hash(path):
     return digest.hexdigest()
 
 
-def record_inputs(output, wine, xquartz, emulator):
+MACHO_MAGIC = {b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
+OVERLAY_MANIFEST = "overlay-manifest.json"
+# Where overlay paths land inside the App (see build_release_app.sh [4/7]).
+OVERLAY_DESTINATIONS = {
+    "wine/": "Contents/Resources/EmbeddedWine/*/Contents/Resources/wine/",
+    "CompatLayers/": "Contents/Resources/CompatLayers/",
+}
+OVERLAY_REQUIRED = (
+    "wine/lib/wine/x86_64-windows/winegstreamer.dll",
+    "wine/lib/wine/x86_64-windows/winemetal.dll",
+    "wine/lib/wine/i386-windows/winemetal.dll",
+    "wine/lib/wine/x86_64-unix/winemetal.so",
+    "CompatLayers/dxmt/x64/d3d11.dll", "CompatLayers/dxmt/x64/dxgi.dll", "CompatLayers/dxmt/x64/d3d10core.dll",
+    "CompatLayers/dxmt/x86/d3d11.dll", "CompatLayers/dxmt/x86/dxgi.dll", "CompatLayers/dxmt/x86/d3d10core.dll",
+    "CompatLayers/dxvk/x64/d3d11.dll", "CompatLayers/dxvk/x64/d3d10core.dll",
+    "CompatLayers/dxvk/x86/d3d11.dll", "CompatLayers/dxvk/x86/d3d10core.dll",
+)
+
+
+WINE_BUILTIN_MARKER = b"Wine builtin DLL"
+
+
+def has_wine_builtin_marker(path):
+    """Wine treats a PE file with this DOS-stub marker as its own builtin DLL:
+    it then loads lib/wine's copy instead of one in system32, and refuses one
+    next to a game exe under a 'native' override. CompatLayers must not carry it."""
+    with Path(path).open("rb") as f:
+        head = f.read(0x40 + len(WINE_BUILTIN_MARKER))
+    return head[:2] == b"MZ" and head[0x40:] == WINE_BUILTIN_MARKER
+
+
+def is_macho(path):
+    with Path(path).open("rb") as f:
+        return f.read(4) in MACHO_MAGIC
+
+
+def overlay_record(overlay):
+    overlay = Path(overlay).resolve()
+    manifest = json.loads((overlay / OVERLAY_MANIFEST).read_text())
+    files = manifest["files"]
+    require(set(OVERLAY_REQUIRED).issubset(files), "Runtime overlay is missing required files")
+    actual = {str(p.relative_to(overlay)) for p in overlay.rglob("*") if p.is_file() and p.name != OVERLAY_MANIFEST}
+    require(actual == set(files), "Runtime overlay contents differ from its manifest")
+    for rel, digest in files.items():
+        require(sha(overlay / rel) == digest, f"Runtime overlay file changed: {rel}")
+        if rel.startswith("CompatLayers/"):
+            require(not has_wine_builtin_marker(overlay / rel),
+                    f"Translation layer still marked as a Wine builtin DLL, Wine would not load it: {rel}")
+    return {"path": str(overlay), "sha256": tree_hash(overlay), "stamp": manifest.get("stamp"),
+            "wine_builds": manifest.get("wine_builds", {}), "files": files}
+
+
+def overlay_app_path(app, rel):
+    for prefix, destination in OVERLAY_DESTINATIONS.items():
+        if rel.startswith(prefix):
+            matches = sorted(Path(app).glob(destination + rel[len(prefix):]))
+            require(len(matches) == 1, f"Expected exactly one App copy of overlay file {rel}")
+            return matches[0]
+    raise ValueError(f"Unknown overlay destination for {rel}")
+
+
+def verify_overlay_in_app(record, app):
+    for rel, digest in record["files"].items():
+        path = overlay_app_path(app, rel)
+        if is_macho(path):
+            # codesign rewrites Mach-O files; their signature is checked by codesign --verify.
+            continue
+        require(sha(path) == digest, f"App does not contain the runtime overlay version of {rel}")
+
+
+def record_inputs(output, wine, xquartz, emulator, overlay=None):
     inputs = {}
     for name, source in (("wine", wine), ("xquartz", xquartz), ("emulator", emulator)):
         if source:
@@ -95,12 +166,18 @@ def record_inputs(output, wine, xquartz, emulator):
                 record["version"] = info.get("CFBundleShortVersionString")
                 record["build"] = info.get("CFBundleVersion")
             inputs[name] = record
+    if overlay:
+        inputs["runtime_overlay"] = overlay_record(overlay)
     atomic_write(output, json.dumps(inputs, indent=2) + "\n")
 
 
-def verify_inputs(path):
-    for record in json.loads(Path(path).read_text()).values():
+def verify_inputs(path, app=None):
+    inputs = json.loads(Path(path).read_text())
+    for record in inputs.values():
         require(tree_hash(record["path"]) == record["sha256"], "External build input changed during assembly")
+    if app is not None:
+        require("runtime_overlay" in inputs, "Build inputs do not record the runtime overlay")
+        verify_overlay_in_app(inputs["runtime_overlay"], app)
 
 
 def validate_release_origin(release, source_commit, allowed_assets, resolve_commit):
@@ -232,7 +309,6 @@ def check_item(item, version, build, url):
 def sign_app(app, identity):
     app = Path(app).resolve()
     require(app.is_dir() and app.suffix == ".app", "Expected an existing App")
-    macho_magic = {b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
     code = []
     for path in app.rglob("*"):
         if path.is_symlink():
@@ -241,10 +317,8 @@ def sign_app(app, identity):
             # Data-only bundles without executables are not code signing targets.
             if path.suffix != ".bundle" or (path / "Contents/MacOS").is_dir():
                 code.append(path)
-        elif path.is_file():
-            with path.open("rb") as f:
-                if f.read(4) in macho_magic:
-                    code.append(path)
+        elif path.is_file() and is_macho(path):
+            code.append(path)
     for path in sorted(code, key=lambda p: len(p.parts), reverse=True) + [app]:
         args = ["codesign", "--force", "--sign", identity, "--preserve-metadata=entitlements"]
         args += ["--timestamp=none"] if identity == "-" else ["--timestamp", "--options", "runtime"]
@@ -522,8 +596,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("sign-app"); p.add_argument("app", type=Path); p.add_argument("--identity", default="-")
-    p = sub.add_parser("record-inputs"); p.add_argument("output", type=Path); p.add_argument("wine"); p.add_argument("xquartz"); p.add_argument("emulator")
-    p = sub.add_parser("verify-inputs"); p.add_argument("inputs", type=Path)
+    p = sub.add_parser("record-inputs"); p.add_argument("output", type=Path); p.add_argument("wine"); p.add_argument("xquartz"); p.add_argument("emulator"); p.add_argument("--overlay")
+    p = sub.add_parser("verify-inputs"); p.add_argument("inputs", type=Path); p.add_argument("--app", type=Path)
     p = sub.add_parser("dmg"); p.add_argument("--app", type=Path, default=DIST / "Shiori.app"); p.add_argument("--output", type=Path)
     for name in ("feed", "verify"):
         p = sub.add_parser(name)
@@ -540,8 +614,8 @@ def main():
     p = sub.add_parser("verify-online"); p.add_argument("feed", type=Path); p.add_argument("--public-feed", action="store_true"); p.add_argument("--promotion", action="store_true"); p.add_argument("--build"); p.add_argument("--key-file", type=Path, default=PUBLIC_KEY)
     args = parser.parse_args()
     if args.command == "sign-app": sign_app(args.app, args.identity)
-    elif args.command == "record-inputs": record_inputs(args.output, args.wine, args.xquartz, args.emulator)
-    elif args.command == "verify-inputs": verify_inputs(args.inputs)
+    elif args.command == "record-inputs": record_inputs(args.output, args.wine, args.xquartz, args.emulator, args.overlay)
+    elif args.command == "verify-inputs": verify_inputs(args.inputs, args.app)
     elif args.command == "dmg":
         version, _ = version_fields(metadata(args.app)); make_dmg(args.app, args.output or DIST / f"Shiori-{version}.dmg")
     elif args.command in ("feed", "verify"):

@@ -73,14 +73,14 @@ struct RuntimeInstaller {
 
         guard let sourceURL = selectedAssetURL else {
             NSWorkspace.shared.open(kind.fallbackURL)
-            throw NSError(domain: "RuntimeInstaller", code: 1, userInfo: [NSLocalizedDescriptionKey: "未找到可下载安装包，已为你打开官方发布页。"])
+            throw NSError(domain: "RuntimeInstaller", code: 1, userInfo: [NSLocalizedDescriptionKey: AppLanguage.text("未找到可下载安装包，已为你打开官方发布页。")])
         }
 
         var downloadReq = URLRequest(url: sourceURL)
         downloadReq.setValue("Shiori/1.0", forHTTPHeaderField: "User-Agent")
         let (tmpURL, response) = try await session.download(for: downloadReq)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw NSError(domain: "RuntimeInstaller", code: 2, userInfo: [NSLocalizedDescriptionKey: "下载安装包失败（网络或服务器返回异常）。"])
+            throw NSError(domain: "RuntimeInstaller", code: 2, userInfo: [NSLocalizedDescriptionKey: AppLanguage.text("下载安装包失败（网络或服务器返回异常）。")])
         }
 
         let targetURL = dir.appendingPathComponent(sourceURL.lastPathComponent)
