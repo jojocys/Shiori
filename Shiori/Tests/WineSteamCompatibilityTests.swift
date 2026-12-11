@@ -21,7 +21,7 @@ final class WineSteamCompatibilityTests: XCTestCase {
 
     // MARK: 期望状态
 
-    func testDefaultSettingsCoverRuntimeGraphicsD3D12AndVideoGlobally() {
+    func testDefaultSettingsLeaveD3D12Available() {
         var settings = WineSteamCompatSettings()
         settings.d3d11Backend = .dxmt
         let state = WineSteamCompatibility.desiredState(settings: settings, prefix: prefix,
@@ -32,7 +32,8 @@ final class WineSteamCompatibilityTests: XCTestCase {
         }
         XCTAssertEqual(value(state, key: overrides, name: "d3d11"), "native,builtin")
         XCTAssertEqual(value(state, key: overrides, name: "dxgi"), "native,builtin")
-        XCTAssertEqual(value(state, key: overrides, name: "d3d12"), "")
+        XCTAssertNil(value(state, key: overrides, name: "d3d12"))
+        XCTAssertNil(value(state, key: overrides, name: "d3d12core"))
         XCTAssertEqual(value(state, key: WineSteamCompatibility.mediaFoundationKey,
                              name: WineSteamCompatibility.hardwareVideoOutputName), "N")
         for executable in WineSteamCompatibility.steamClientExecutables {
@@ -269,7 +270,7 @@ final class WineSteamCompatibilityTests: XCTestCase {
         let importData = try Data(contentsOf: prefix.appendingPathComponent(imports[0]))
         let importText = try XCTUnwrap(String(data: importData.dropFirst(2), encoding: .utf16LittleEndian))
         XCTAssertTrue(importText.contains("[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]"))
-        XCTAssertTrue(importText.contains("\"d3d12\"=\"\""))
+        XCTAssertFalse(importText.contains("\"d3d12\"=\"\""))
 
         let second = try WineSteamCompatibility.ensure(prefix: prefix, wineBinary: wine.path, settings: settings,
                                                        layers: [.dxvk: source], perGame: [])

@@ -168,6 +168,7 @@ struct GameStoreFile: Codable {
     var wineSteamCompat: WineSteamCompatSettings?
     // 是否已看过“已启用 Wine Steam 兼容层”提示。
     var hasSeenWineSteamCompatNotice: Bool?
+    var wineSteamGameProfiles: [String: WineSteamGameProfile]? = nil
 }
 
 struct ScanCandidate: Identifiable, Hashable {

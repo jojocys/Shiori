@@ -15,7 +15,6 @@ struct SettingsView: View {
                 if store.wineSteamCompat.enabled {
                     vcRuntimeCard
                     graphicsCard
-                    d3d12Card
                     videoCard
                     perGameCard
                 }
@@ -137,25 +136,6 @@ struct SettingsView: View {
         }
     }
 
-    private var d3d12Card: some View {
-        let control = Toggle("", isOn: Binding(
-            get: { store.wineSteamCompat.d3d12Policy == .preferD3D11 },
-            set: {
-                store.wineSteamCompat.d3d12Policy = $0 ? .preferD3D11 : .allow
-                store.announceWineSteamCompatChange()
-            }
-        ))
-        .labelsHidden()
-        .toggleStyle(.switch)
-        return settingRow(
-            title: "D3D12 游戏优先使用 D3D11",
-            control: AnyView(control),
-            purpose: "macOS 上的 D3D12 支持非常有限。开启后对游戏隐藏 D3D12，同时支持 D3D11 的引擎（如虚幻引擎）会自动改用 D3D11。",
-            scope: "Wine Steam Prefix 中的所有游戏。",
-            effect: "解决默认使用 D3D12 的游戏启动即退出的问题。只支持 D3D12 的游戏无论是否开启都无法运行。"
-        )
-    }
-
     private var videoCard: some View {
         settingRow(
             title: "视频改用 CPU 解码输出",
@@ -171,7 +151,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("单个游戏的图形后端")
                     .font(.headline)
-                Text("某款游戏在全局图形转换下出现问题时，可为它单独指定后端。选择“跟随全局”则使用上面的设置。修改会写入该游戏 exe 的 Wine 程序设置；选择另一种转换组件时，会在游戏 exe 所在目录放入对应 DLL，还原时一并删除。")
+                Text("自动模式优先使用该游戏的已知配置。你也可以单独选择渲染模式和图形后端。启动后，请在这里确认游戏能正常进入。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -192,13 +172,37 @@ struct SettingsView: View {
                                 get: { store.perGameBackend(for: game) },
                                 set: { store.setPerGameBackend($0, for: game) }
                             )) {
-                                Text("跟随全局").tag(WineGraphicsBackend?.none)
+                                Text("自动选择图形后端").tag(WineGraphicsBackend?.none)
                                 ForEach(WineGraphicsBackend.allCases) { backend in
                                     Text(LocalizedStringKey(backend.title)).tag(Optional(backend))
                                 }
                             }
                             .labelsHidden()
                             .frame(width: 230)
+                        }
+                        HStack {
+                            Picker("启动渲染模式", selection: Binding<WineSteamGameRenderer?>(
+                                get: { store.wineSteamGameRenderer(game) },
+                                set: { store.setWineSteamGameRenderer($0, for: game) }
+                            )) {
+                                Text("自动").tag(WineSteamGameRenderer?.none)
+                                Text("游戏默认").tag(Optional(WineSteamGameRenderer.gameDefault))
+                                Text("DX11").tag(Optional(WineSteamGameRenderer.directX11))
+                            }
+                            .disabled(store.isLaunchingWineSteamGame(game))
+                            Spacer()
+                            if store.canConfirmWineSteamGameProfile(game) {
+                                Button("确认启动正常") { store.confirmWineSteamGameProfile(game) }
+                            } else if store.wineSteamGameProfileIsConfirmed(game) {
+                                Label("启动配置已验证", systemImage: "checkmark.circle")
+                                    .foregroundStyle(.secondary)
+                                Button("重新检测") { store.resetWineSteamGameConfirmation(game) }
+                            }
+                        }
+                        if let diagnostic = store.wineSteamGameDiagnostic(game) {
+                            Text(LocalizedStringKey(diagnostic.messageKey))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                         Divider()
                     }

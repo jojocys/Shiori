@@ -1,6 +1,6 @@
 {
-  "build": 13,
-  "version": "0.3.0",
-  "notes": "新增四语界面，改善 Wine Steam 兼容性、后台扫描及退出流程。 / Added four-language UI and improved Wine Steam compatibility, background scanning, and shutdown.",
+  "build": 14,
+  "version": "0.3.1",
+  "notes": "修复 Wine Steam 游戏启动流程，按游戏应用并保存兼容设置。 / Fixed Wine Steam game launching and added per-game compatibility profiles.",
   "url": "https://github.com/jojocys/Shiori/releases/latest"
 }

@@ -54,6 +54,10 @@ final class AppStore: ObservableObject {
     // 已确认检测到游戏进程的 Wine Steam AppID，保留为本地启动历史。
     @Published var launchedWineSteamAppIDs: Set<String> = []
     @Published var launchingWineSteamAppIDs: Set<String> = []
+    @Published private var wineSteamGameProfiles: [String: WineSteamGameProfile] = [:]
+    @Published private var wineSteamLaunchCandidates: [String: WineSteamGameProfile.Signature] = [:]
+    @Published private var wineSteamLaunchDiagnostics: [String: WineSteamStartupDiagnostic] = [:]
+    private var wineSteamLaunchAttempts: [String: Date] = [:]
     // Wine Steam 兼容层：设置修改后立即保存，下次启动 Steam 前自动应用。
     @Published var wineSteamCompat = WineSteamCompatSettings() {
         didSet { if !isLoadingConfiguration, oldValue != wineSteamCompat { save() } }
@@ -216,6 +220,7 @@ final class AppStore: ObservableObject {
             preferredFirmwarePath = file.preferredFirmwarePath ?? ""
             launchedWineSteamAppIDs = Set(file.launchedWineSteamAppIDs ?? [])
             wineSteamCompat = file.wineSteamCompat ?? WineSteamCompatSettings()
+            wineSteamGameProfiles = file.wineSteamGameProfiles ?? [:]
             hasSeenWineSteamCompatNotice = file.hasSeenWineSteamCompatNotice ?? false
             repairLegacyPlatformMetadata()
             refreshSelectedScanResult(repairLegacyPlatform: true)
@@ -250,7 +255,8 @@ final class AppStore: ObservableObject {
             preferredFirmwarePath: preferredFirmwarePath,
             launchedWineSteamAppIDs: Array(launchedWineSteamAppIDs),
             wineSteamCompat: wineSteamCompat,
-            hasSeenWineSteamCompatNotice: hasSeenWineSteamCompatNotice
+            hasSeenWineSteamCompatNotice: hasSeenWineSteamCompatNotice,
+            wineSteamGameProfiles: wineSteamGameProfiles
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -1058,7 +1064,9 @@ final class AppStore: ObservableObject {
 
     private func launchWineSteamGameAfterClientReady(_ game: SteamLibraryGame, in context: WineSteamEntryContext) async {
         guard !Task.isCancelled else { return }
-        guard let request = WineSteamLaunchRequest(gameAppID: game.appID) else {
+        let key = WineSteamGameProfile.key(appID: game.appID, prefix: context.prefixPath)
+        let signature = wineSteamGameSignature(game, key: key)
+        guard let request = WineSteamLaunchRequest(gameAppID: game.appID, renderer: signature.renderer) else {
             status = AppMessage("{1} 的 Steam AppID 无效，无法启动。", "\(game.name)")
             return
         }
@@ -1081,6 +1089,12 @@ final class AppStore: ObservableObject {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
         isWineSteamRunning = true
+        let prefix = URL(fileURLWithPath: context.prefixPath)
+        if let record = try? WineSteamCompatibility.loadRecord(prefix: prefix),
+           WineSteamCompatibility.hasLegacyD3D12Block(record) {
+            status = AppMessage("请先正常退出 Wine Steam，再从 Shiori 打开，以撤销旧版 D3D12 屏蔽。")
+            return
+        }
         let existing = await Task.detached(priority: .utility) {
             WineSteamProcessService.gamePIDs(game, in: context)
         }.value
@@ -1089,15 +1103,39 @@ final class AppStore: ObservableObject {
             confirmWineSteamGameLaunch(game, message: AppMessage("{1} 已在运行。", "\(game.name)"))
             return
         }
+        let startedAt = Date()
+        wineSteamLaunchAttempts[key] = startedAt
+        wineSteamLaunchCandidates[key] = nil
+        wineSteamLaunchDiagnostics[key] = nil
         guard await launchWineSteam(request,
             successMessage: AppMessage("已发送启动请求，正在确认游戏进程…"), missingSteamMessage: AppMessage("未找到游戏所属的 Wine Steam。"),
             allowInstallerFallback: false, contextOverride: context), !Task.isCancelled else { return }
         let launched = await waitForWineSteamGame(game, in: context, excluding: existing, timeout: 30)
         guard !Task.isCancelled else { return }
         if launched {
-            confirmWineSteamGameLaunch(game, message: AppMessage("已确认启动：{1}", "\(game.name)"))
+            confirmWineSteamGameLaunch(game, message: AppMessage("已检测到 {1} 的游戏进程。进入游戏后可在设置中确认启动正常。", "\(game.name)"))
+            wineSteamLaunchCandidates[key] = signature
+            Task { [weak self] in
+                // A process can appear several seconds before Unreal writes its crash report.
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                await self?.checkWineSteamStartupDiagnostic(game, context: context, key: key, since: startedAt)
+            }
         } else {
             status = AppMessage("已发送启动请求，但 30 秒内未检测到 {1} 的进程；请在 Steam 客户端中查看提示。", "\(game.name)")
+            await checkWineSteamStartupDiagnostic(game, context: context, key: key, since: startedAt)
+        }
+    }
+
+    private func checkWineSteamStartupDiagnostic(_ game: SteamLibraryGame, context: WineSteamEntryContext,
+                                                key: String, since: Date) async {
+        let diagnostic = await Task.detached(priority: .utility) {
+            WineSteamStartupDiagnostic.recent(installDir: game.installDir, prefix: context.prefixPath, since: since)
+        }.value
+        guard !Task.isCancelled, wineSteamLaunchAttempts[key] == since else { return }
+        wineSteamLaunchAttempts[key] = nil
+        if let diagnostic {
+            wineSteamLaunchCandidates[key] = nil
+            wineSteamLaunchDiagnostics[key] = diagnostic
         }
     }
 
@@ -1275,6 +1313,76 @@ final class AppStore: ObservableObject {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private func wineSteamGameProfileKey(_ game: SteamLibraryGame) -> String? {
+        guard let context = contextForSteamGame(game) else { return nil }
+        return WineSteamGameProfile.key(appID: game.appID, prefix: context.prefixPath)
+    }
+
+    private func wineSteamGameSignature(_ game: SteamLibraryGame, key: String) -> WineSteamGameProfile.Signature {
+        let settings = wineSteamCompat
+        let checkedRuntime = runtimeReport.resolvedWineBinaryPath
+        let runtime = RuntimeManager.resolveBundledWineBinary()
+            ?? (checkedRuntime.isEmpty ? preferredWineBinaryPath : checkedRuntime)
+        let binary = URL(fileURLWithPath: runtime).resolvingSymlinksInPath()
+        let modified = (try? binary.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970 ?? 0
+        let stored = wineSteamGameProfiles[key]
+        let renderer = WineSteamGameProfile.renderer(manual: stored?.renderer, appID: game.appID,
+                                                     compatibilityEnabled: settings.enabled)
+        let signature = WineSteamGameProfile.Signature(
+            gameBuild: game.buildID, wineRuntime: "\(binary.path)|\(modified)", renderer: renderer,
+            d3d11Backend: WineSteamGameProfile.backend(manual: settings.perGameBackend[game.appID],
+                                                      appID: game.appID) ?? settings.d3d11Backend,
+            compatibilityEnabled: settings.enabled, nativeVCRuntime: settings.vcRuntimeNativeFirst,
+            cpuVideoOutput: settings.cpuVideoOutput)
+        return stored?.resolve(signature) ?? signature
+    }
+
+    func wineSteamGameRenderer(_ game: SteamLibraryGame) -> WineSteamGameRenderer? {
+        wineSteamGameProfileKey(game).flatMap { wineSteamGameProfiles[$0]?.renderer }
+    }
+
+    func setWineSteamGameRenderer(_ renderer: WineSteamGameRenderer?, for game: SteamLibraryGame) {
+        guard let key = wineSteamGameProfileKey(game) else { return }
+        wineSteamGameProfiles[key] = renderer.map { WineSteamGameProfile(renderer: $0) }
+        wineSteamLaunchCandidates[key] = nil
+        wineSteamLaunchAttempts[key] = nil
+        wineSteamLaunchDiagnostics[key] = nil
+        save()
+    }
+
+    func wineSteamGameDiagnostic(_ game: SteamLibraryGame) -> WineSteamStartupDiagnostic? {
+        wineSteamGameProfileKey(game).flatMap { wineSteamLaunchDiagnostics[$0] }
+    }
+
+    func canConfirmWineSteamGameProfile(_ game: SteamLibraryGame) -> Bool {
+        guard let key = wineSteamGameProfileKey(game), let candidate = wineSteamLaunchCandidates[key] else { return false }
+        return candidate == wineSteamGameSignature(game, key: key)
+    }
+
+    func wineSteamGameProfileIsConfirmed(_ game: SteamLibraryGame) -> Bool {
+        guard let key = wineSteamGameProfileKey(game), let saved = wineSteamGameProfiles[key]?.confirmed else { return false }
+        return saved == wineSteamGameSignature(game, key: key)
+    }
+
+    func resetWineSteamGameConfirmation(_ game: SteamLibraryGame) {
+        guard let key = wineSteamGameProfileKey(game), wineSteamGameProfiles[key]?.confirmed != nil else { return }
+        wineSteamGameProfiles[key]?.confirmed = nil
+        wineSteamLaunchCandidates[key] = nil
+        wineSteamLaunchAttempts[key] = nil
+        wineSteamLaunchDiagnostics[key] = nil
+        save()
+    }
+
+    func confirmWineSteamGameProfile(_ game: SteamLibraryGame) {
+        guard canConfirmWineSteamGameProfile(game), let key = wineSteamGameProfileKey(game),
+              let candidate = wineSteamLaunchCandidates.removeValue(forKey: key) else { return }
+        var profile = wineSteamGameProfiles[key] ?? WineSteamGameProfile()
+        profile.confirmed = candidate
+        wineSteamGameProfiles[key] = profile
+        save()
+    }
+
     func perGameBackend(for game: SteamLibraryGame) -> WineGraphicsBackend? {
         wineSteamCompat.perGameBackend[game.appID]
     }
@@ -1317,14 +1425,15 @@ final class AppStore: ObservableObject {
     private func applyWineSteamCompatibility(context: WineSteamEntryContext, wineBinary: String, force: Bool) async -> String? {
         let settings = wineSteamCompat
         let games = wineSteamGames.filter {
-            settings.perGameBackend[$0.appID] != nil
+            WineSteamGameProfile.backend(manual: settings.perGameBackend[$0.appID], appID: $0.appID) != nil
                 && SteamLibraryRouting.context(for: $0, bindings: steamLibraryBindings)?.prefixPath == context.prefixPath
         }
         let prefix = URL(fileURLWithPath: context.prefixPath, isDirectory: true)
         let result: Result<WineSteamCompatReport, Error> = await Task.detached(priority: .userInitiated) {
             let layers = AppStore.availableCompatLayers(wineBinary: wineBinary)
             let targets = games.compactMap { game -> WineSteamCompatPerGameTarget? in
-                guard let backend = settings.perGameBackend[game.appID] else { return nil }
+                guard let backend = WineSteamGameProfile.backend(manual: settings.perGameBackend[game.appID],
+                                                                 appID: game.appID) else { return nil }
                 return WineSteamCompatPerGameTarget(appID: game.appID, backend: backend,
                     executables: WineSteamCompatibility.executableTargets(installPath: game.installPath))
             }
