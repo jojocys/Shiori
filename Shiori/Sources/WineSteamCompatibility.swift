@@ -30,13 +30,6 @@ enum WineGraphicsBackend: String, Codable, CaseIterable, Identifiable, Sendable 
     static let allGraphicsDLLs = ["d3d11", "dxgi", "d3d10core"]
 }
 
-enum WineD3D12Policy: String, Codable, CaseIterable, Identifiable, Sendable {
-    case preferD3D11
-    case allow
-
-    var id: String { rawValue }
-}
-
 struct WineSteamCompatSettings: Codable, Equatable, Sendable {
     /// 默认 DXMT：直接翻译到 Metal，在 Apple Silicon 上的性能与 D3D11 覆盖面都优于已停止更新的
     /// DXVK-macOS（经 MoltenVK）。DXMT 不可用时自动退到 DXVK，再退到 WineD3D。
@@ -45,7 +38,6 @@ struct WineSteamCompatSettings: Codable, Equatable, Sendable {
     var enabled = true
     var vcRuntimeNativeFirst = true
     var d3d11Backend: WineGraphicsBackend = Self.defaultBackend
-    var d3d12Policy: WineD3D12Policy = .preferD3D11
     var cpuVideoOutput = true
     var diagnosticLogging = false
     /// Steam AppID → 单个游戏使用的图形后端；未列出的游戏跟随全局设置。
@@ -54,7 +46,7 @@ struct WineSteamCompatSettings: Codable, Equatable, Sendable {
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, vcRuntimeNativeFirst, d3d11Backend, d3d12Policy, cpuVideoOutput, diagnosticLogging, perGameBackend
+        case enabled, vcRuntimeNativeFirst, d3d11Backend, cpuVideoOutput, diagnosticLogging, perGameBackend
     }
 
     init(from decoder: Decoder) throws {
@@ -63,7 +55,6 @@ struct WineSteamCompatSettings: Codable, Equatable, Sendable {
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? defaults.enabled
         vcRuntimeNativeFirst = try container.decodeIfPresent(Bool.self, forKey: .vcRuntimeNativeFirst) ?? defaults.vcRuntimeNativeFirst
         d3d11Backend = (try? container.decodeIfPresent(WineGraphicsBackend.self, forKey: .d3d11Backend)) ?? defaults.d3d11Backend
-        d3d12Policy = (try? container.decodeIfPresent(WineD3D12Policy.self, forKey: .d3d12Policy)) ?? defaults.d3d12Policy
         cpuVideoOutput = try container.decodeIfPresent(Bool.self, forKey: .cpuVideoOutput) ?? defaults.cpuVideoOutput
         diagnosticLogging = try container.decodeIfPresent(Bool.self, forKey: .diagnosticLogging) ?? defaults.diagnosticLogging
         perGameBackend = (try? container.decodeIfPresent([String: WineGraphicsBackend].self, forKey: .perGameBackend)) ?? [:]
@@ -232,7 +223,13 @@ enum WineSteamCompatibility {
         "msvcp140", "msvcp140_1", "msvcp140_2", "msvcp140_atomic_wait",
         "vcruntime140", "vcruntime140_1", "concrt140", "vcomp140"
     ]
-    static let d3d12DLLs = ["d3d12", "d3d12core"]
+    static func hasLegacyD3D12Block(_ record: WineSteamCompatRecord?) -> Bool {
+        record?.registry.contains {
+            $0.key.caseInsensitiveCompare(dllOverridesKey) == .orderedSame
+                && ["d3d12", "d3d12core"].contains($0.name.lowercased())
+                && $0.appliedValue.isEmpty
+        } ?? false
+    }
     /// Steam 客户端自身的进程不使用翻译层，避免影响商店、好友等内嵌网页界面。
     static let steamClientExecutables = ["steam.exe", "steamwebhelper.exe", "steamservice.exe", "gameoverlayui.exe"]
 
@@ -291,13 +288,6 @@ enum WineSteamCompatibility {
                             key: appDefaultsKey(executable: executable), name: dll, value: "builtin"))
                     }
                 }
-            }
-        }
-
-        if settings.d3d12Policy == .preferD3D11 {
-            // 空字符串表示禁用：引擎检测不到 D3D12 后改走 D3D11。
-            for dll in d3d12DLLs {
-                state.registry.append(WineRegistryValue(key: dllOverridesKey, name: dll, value: ""))
             }
         }
 

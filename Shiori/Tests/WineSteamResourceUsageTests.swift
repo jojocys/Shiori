@@ -2,43 +2,18 @@ import Combine
 import XCTest
 @testable import Shiori
 
-final class WineSteamAutoQuitPolicyTests: XCTestCase {
-    private let start = Date(timeIntervalSince1970: 1_000)
-
-    func testSteamQuitsOnlyAfterAFullIdleGracePeriod() {
-        let first = WineSteamAutoQuitPolicy.decide(.idle, idleSince: nil, now: start)
-        XCTAssertEqual(first, .keepWaiting(idleSince: start))
-        let early = start.addingTimeInterval(WineSteamAutoQuitPolicy.idleGrace - 1)
-        XCTAssertEqual(WineSteamAutoQuitPolicy.decide(.idle, idleSince: start, now: early), .keepWaiting(idleSince: start))
-        let due = start.addingTimeInterval(WineSteamAutoQuitPolicy.idleGrace)
-        XCTAssertEqual(WineSteamAutoQuitPolicy.decide(.idle, idleSince: start, now: due), .requestShutdown)
-    }
-
-    func testAGameOrAnUnreadableProcessTableRestartsTheGracePeriod() {
-        let late = start.addingTimeInterval(600)
-        XCTAssertEqual(WineSteamAutoQuitPolicy.decide(.gameRunning, idleSince: start, now: late), .keepWaiting(idleSince: nil))
-        XCTAssertEqual(WineSteamAutoQuitPolicy.decide(.unknown, idleSince: start, now: late), .keepWaiting(idleSince: nil))
-        XCTAssertEqual(WineSteamAutoQuitPolicy.decide(.steamBusy, idleSince: start, now: late), .keepWaiting(idleSince: nil))
-    }
-
-    func testMonitoringEndsWhenTheClientIsAlreadyGone() {
-        XCTAssertEqual(WineSteamAutoQuitPolicy.decide(.clientGone, idleSince: start, now: start), .stopMonitoring)
-    }
-}
-
-final class WineSteamProcessRoleTests: XCTestCase {
-    func testSteamClientAndWineServicesAreNotGames() {
+final class WineSteamClientProcessTests: XCTestCase {
+    func testMatchesSteamAndWebHelperExecutableNames() {
         let steam = "C:\\Program Files (x86)\\Steam\\steam.exe -no-cef-sandbox -foreground"
         let helper = "C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win64\\steamwebhelper.exe -steampath=C:\\Steam\\steam.exe"
-        XCTAssertEqual(WineSteamProcessService.classify(steam), .steamClient)
-        XCTAssertEqual(WineSteamProcessService.classify(helper), .steamClient)
-        XCTAssertEqual(WineSteamProcessService.classify("C:\\windows\\system32\\winedevice.exe"), .runtimeService)
-        XCTAssertEqual(WineSteamProcessService.classify("/opt/wine/bin/wineserver"), .runtimeService)
+        XCTAssertTrue(WineSteamProcessService.isSteamClientCommandLine(steam))
+        XCTAssertTrue(WineSteamProcessService.isSteamClientCommandLine(helper))
     }
 
-    func testUnknownExecutablesKeepSteamAlive() {
-        XCTAssertEqual(WineSteamProcessService.classify("C:\\Games\\Sample\\Sample.exe -windowed"), .other)
-        XCTAssertEqual(WineSteamProcessService.classify("C:\\Games\\Sample\\launcher.exe"), .other)
+    func testExcludesWineServicesAndGameExecutables() {
+        XCTAssertFalse(WineSteamProcessService.isSteamClientCommandLine("C:\\windows\\system32\\winedevice.exe"))
+        XCTAssertFalse(WineSteamProcessService.isSteamClientCommandLine("/opt/wine/bin/wineserver"))
+        XCTAssertFalse(WineSteamProcessService.isSteamClientCommandLine("C:\\Games\\Sample\\Sample.exe -windowed"))
     }
 }
 
@@ -145,17 +120,6 @@ final class SteamSnapshotPublishingTests: XCTestCase {
         XCTAssertEqual(changes, 0)
     }
 
-    func testAutoQuitSettingPersistsAndDefaultsOn() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Shiori-AutoQuit-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let data = root.appendingPathComponent("data")
-        let store = AppStore(appDataDirectory: data, initializeRuntime: false, homeDirectory: root.appendingPathComponent("home"))
-        XCTAssertTrue(store.autoQuitWineSteamAfterGame)
-        store.autoQuitWineSteamAfterGame = false
-        let reloaded = AppStore(appDataDirectory: data, initializeRuntime: false, homeDirectory: root.appendingPathComponent("home"))
-        XCTAssertFalse(reloaded.autoQuitWineSteamAfterGame)
-    }
 }
 
 /// Opt-in, read-only timing of one background Steam library scan against the
@@ -198,11 +162,6 @@ final class SteamScanCostMeasurement: XCTestCase {
             print("SCAN probe prefix=\(context.prefixPath) envMs=\(String(format: "%.1f", envMs)) tagged=\(tagged?.count ?? -1) "
                   + "envMains=\(mains) serviceMs=\(String(format: "%.1f", Date().timeIntervalSince(start2) * 1000)) serviceMains=\(viaService.count)")
         }
-        for context in contexts {
-            let start = Date()
-            let busy = WineSteamActivity.isBusy(context: context)
-            print("SCAN activity prefix=\(context.prefixPath) busy=\(busy) ms=\(String(format: "%.1f", Date().timeIntervalSince(start) * 1000))")
-        }
         let usage = rusage_self()
         print("SCAN contexts=\(contexts.count) macGames=\(snapshot?.macGames.count ?? 0) wineGames=\(snapshot?.wineGames.count ?? 0) "
               + "ms=\(timings.map { String(format: "%.1f", $0) }.joined(separator: ",")) cpu_s=\(usage)")
@@ -213,54 +172,6 @@ final class SteamScanCostMeasurement: XCTestCase {
         getrusage(RUSAGE_SELF, &usage)
         return String(format: "%.2f", Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec)
                       + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6)
-    }
-}
-
-final class WineSteamActivityTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 10_000)
-
-    func testRecentCloudOrContentLogWritesMeanSteamIsBusy() {
-        XCTAssertTrue(WineSteamActivity.isBusy(logModificationDates: [now.addingTimeInterval(-5), nil], stateFlags: ["4"], now: now))
-        XCTAssertFalse(WineSteamActivity.isBusy(logModificationDates: [now.addingTimeInterval(-WineSteamActivity.logQuietPeriod), nil],
-                                                stateFlags: ["4"], now: now))
-        XCTAssertFalse(WineSteamActivity.isBusy(logModificationDates: [nil, nil], stateFlags: [], now: now))
-    }
-
-    func testContentWorkStateFlagsKeepSteamOpenButPausedOrInstalledDoNot() {
-        for busy in ["1026", "1028", "260", "1048580", "4194308", "131076"] {
-            XCTAssertTrue(WineSteamActivity.isBusy(logModificationDates: [], stateFlags: ["4", busy], now: now), busy)
-        }
-        for quiet in ["4", "6", "1542", "", "garbage"] {
-            XCTAssertFalse(WineSteamActivity.isBusy(logModificationDates: [], stateFlags: [quiet], now: now), quiet)
-        }
-    }
-
-    func testStateFlagsAreReadFromTabSeparatedManifests() {
-        let manifest = "\"AppState\"\n{\n\t\"appid\"\t\t\"4150720\"\n\t\"StateFlags\"\t\t\"1026\"\n}\n"
-        XCTAssertEqual(WineSteamActivity.stateFlagValues(in: manifest), ["1026"])
-    }
-
-    func testIsolatedSteamFolderFixture() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("shiori-activity-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let steam = root.appendingPathComponent("drive_c/Program Files (x86)/Steam")
-        let logs = steam.appendingPathComponent("logs")
-        let apps = steam.appendingPathComponent("steamapps")
-        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: true)
-        let cloudLog = logs.appendingPathComponent("cloud_log.txt")
-        try Data("upload".utf8).write(to: cloudLog)
-        let manifest = apps.appendingPathComponent("appmanifest_1.acf")
-        try Data("\"AppState\"\n{\n\t\"StateFlags\"\t\t\"4\"\n}\n".utf8).write(to: manifest)
-        let context = WineSteamEntryContext(steamExePath: steam.appendingPathComponent("steam.exe").path,
-                                            prefixPath: root.path, sourceLabel: "test")
-
-        let written = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: cloudLog.path)[.modificationDate] as? Date)
-        XCTAssertTrue(WineSteamActivity.isBusy(context: context, now: written.addingTimeInterval(3)))
-        XCTAssertFalse(WineSteamActivity.isBusy(context: context, now: written.addingTimeInterval(60)))
-
-        try Data("\"AppState\"\n{\n\t\"StateFlags\"\t\t\"1048580\"\n}\n".utf8).write(to: manifest)
-        XCTAssertTrue(WineSteamActivity.isBusy(context: context, now: written.addingTimeInterval(60)))
     }
 }
 

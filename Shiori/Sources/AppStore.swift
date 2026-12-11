@@ -54,21 +54,16 @@ final class AppStore: ObservableObject {
     // 已确认检测到游戏进程的 Wine Steam AppID，保留为本地启动历史。
     @Published var launchedWineSteamAppIDs: Set<String> = []
     @Published var launchingWineSteamAppIDs: Set<String> = []
+    @Published private var wineSteamGameProfiles: [String: WineSteamGameProfile] = [:]
+    @Published private var wineSteamLaunchCandidates: [String: WineSteamGameProfile.Signature] = [:]
+    @Published private var wineSteamLaunchDiagnostics: [String: WineSteamStartupDiagnostic] = [:]
+    private var wineSteamLaunchAttempts: [String: Date] = [:]
     // Wine Steam 兼容层：设置修改后立即保存，下次启动 Steam 前自动应用。
     @Published var wineSteamCompat = WineSteamCompatSettings() {
         didSet { if !isLoadingConfiguration, oldValue != wineSteamCompat { save() } }
     }
     @Published var hasSeenWineSteamCompatNotice = false {
         didSet { if !isLoadingConfiguration, oldValue != hasSeenWineSteamCompatNotice { save() } }
-    }
-    /// Quit a Wine Steam client that Shiori started only to run a game once
-    /// that game (and any other game in the Prefix) has exited.
-    @Published var autoQuitWineSteamAfterGame = true {
-        didSet {
-            guard !isLoadingConfiguration, oldValue != autoQuitWineSteamAfterGame else { return }
-            if !autoQuitWineSteamAfterGame { cancelWineSteamAutoQuitMonitors() }
-            save()
-        }
     }
     @Published var isManagingWineSteamCompat = false
     @Published var wineSteamCompatStatusText = AppLanguage.text("尚未检查 Wine Steam 兼容层。")
@@ -97,8 +92,6 @@ final class AppStore: ObservableObject {
     private var wineSteamDockActivationTask: Task<Void, Never>?
     private var lastWineSteamWindowReopenRequestAt: Date?
     private var lastSteamRefreshRequestAt: Date?
-    /// Prefix path → monitor that quits Steam after its games exit.
-    private var wineSteamAutoQuitTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     @Published private(set) var startingIndependentGames: Set<IndependentGameIdentity> = []
     private var independentGameProcesses: [IndependentGameIdentity: Process] = [:]
     var independentGameProbe: @Sendable (IndependentGameIdentity) async throws -> Bool = { identity in
@@ -227,8 +220,8 @@ final class AppStore: ObservableObject {
             preferredFirmwarePath = file.preferredFirmwarePath ?? ""
             launchedWineSteamAppIDs = Set(file.launchedWineSteamAppIDs ?? [])
             wineSteamCompat = file.wineSteamCompat ?? WineSteamCompatSettings()
+            wineSteamGameProfiles = file.wineSteamGameProfiles ?? [:]
             hasSeenWineSteamCompatNotice = file.hasSeenWineSteamCompatNotice ?? false
-            autoQuitWineSteamAfterGame = file.autoQuitWineSteamAfterGame ?? true
             repairLegacyPlatformMetadata()
             refreshSelectedScanResult(repairLegacyPlatform: true)
             refreshSelectedFontCompatibilityStatus()
@@ -263,7 +256,7 @@ final class AppStore: ObservableObject {
             launchedWineSteamAppIDs: Array(launchedWineSteamAppIDs),
             wineSteamCompat: wineSteamCompat,
             hasSeenWineSteamCompatNotice: hasSeenWineSteamCompatNotice,
-            autoQuitWineSteamAfterGame: autoQuitWineSteamAfterGame
+            wineSteamGameProfiles: wineSteamGameProfiles
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -988,7 +981,7 @@ final class AppStore: ObservableObject {
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.finishSteamOperation(lease) }
-            _ = await self.launchWineSteam(extraArguments: [url],
+            _ = await self.launchWineSteam(.clientURL(url),
                 successMessage: AppMessage("已向该库所属 Wine Steam 发送安装/验证请求：{1}", "\(game.name)"),
                 missingSteamMessage: AppMessage("未找到该游戏所属的 Wine Steam。"),
                 allowInstallerFallback: false, contextOverride: context)
@@ -1005,7 +998,7 @@ final class AppStore: ObservableObject {
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.finishSteamOperation(lease) }
-            _ = await self.launchWineSteam(extraArguments: [], successMessage: nil,
+            _ = await self.launchWineSteam(.openClient, successMessage: nil,
                 missingSteamMessage: AppMessage("未找到 Windows Steam（Steam.exe）。请先安装 Wine 版 Steam。"),
                 allowInstallerFallback: true)
         }
@@ -1035,7 +1028,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    /// 先启动并确认 Wine Steam 客户端，再发送 rungameid，最后确认游戏进程是否出现。
+    /// 按需启动 Wine Steam，再通过 -applaunch 请求启动游戏并确认进程。
     /// 预填充（无清单/AppID）仍转到安装/验证入口。
     func launchWineSteamGame(_ game: SteamLibraryGame) {
         guard isWineSteamGameReadyToLaunch(game) else {
@@ -1071,24 +1064,37 @@ final class AppStore: ObservableObject {
 
     private func launchWineSteamGameAfterClientReady(_ game: SteamLibraryGame, in context: WineSteamEntryContext) async {
         guard !Task.isCancelled else { return }
-        // Only a client that Shiori starts for this game may be quit later;
-        // a Steam the user already had open stays open.
-        let steamWasRunning = await Task.detached(priority: .utility) {
+        let key = WineSteamGameProfile.key(appID: game.appID, prefix: context.prefixPath)
+        let signature = wineSteamGameSignature(game, key: key)
+        guard let request = WineSteamLaunchRequest(gameAppID: game.appID, renderer: signature.renderer) else {
+            status = AppMessage("{1} 的 Steam AppID 无效，无法启动。", "\(game.name)")
+            return
+        }
+        let clientRunning = await Task.detached(priority: .utility) {
             !WineSteamProcessService.mainClientPIDs(in: context.prefixPath).isEmpty
         }.value
         guard !Task.isCancelled else { return }
-        status = AppMessage("正在启动游戏所属的 Wine Steam：{1}", "\(game.name)")
-        guard await launchWineSteam(extraArguments: [], successMessage: AppMessage("正在等待 Wine Steam 客户端就绪…"),
-            missingSteamMessage: AppMessage("未找到该游戏所属的 Wine Steam。"), allowInstallerFallback: false,
-            contextOverride: context), !Task.isCancelled else { return }
-        let ready = await waitForWineSteamClient(in: context, timeout: 20)
-        guard !Task.isCancelled else { return }
-        guard ready else {
-            isWineSteamRunning = false
-            status = AppMessage("未能确认 Wine Steam 客户端已启动，已取消启动 {1}。", "\(game.name)")
-            return
+        if !clientRunning {
+            status = AppMessage("正在启动游戏所属的 Wine Steam：{1}", "\(game.name)")
+            guard await launchWineSteam(.prepareClientForGame, successMessage: AppMessage("正在等待 Wine Steam 客户端就绪…"),
+                missingSteamMessage: AppMessage("未找到该游戏所属的 Wine Steam。"), allowInstallerFallback: false,
+                contextOverride: context), !Task.isCancelled else { return }
+            let ready = await waitForWineSteamClient(in: context, timeout: 20)
+            guard !Task.isCancelled else { return }
+            guard ready else {
+                isWineSteamRunning = false
+                status = AppMessage("未能确认 Wine Steam 客户端已启动，已取消启动 {1}。", "\(game.name)")
+                return
+            }
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
         isWineSteamRunning = true
+        let prefix = URL(fileURLWithPath: context.prefixPath)
+        if let record = try? WineSteamCompatibility.loadRecord(prefix: prefix),
+           WineSteamCompatibility.hasLegacyD3D12Block(record) {
+            status = AppMessage("请先正常退出 Wine Steam，再从 Shiori 打开，以撤销旧版 D3D12 屏蔽。")
+            return
+        }
         let existing = await Task.detached(priority: .utility) {
             WineSteamProcessService.gamePIDs(game, in: context)
         }.value
@@ -1097,108 +1103,40 @@ final class AppStore: ObservableObject {
             confirmWineSteamGameLaunch(game, message: AppMessage("{1} 已在运行。", "\(game.name)"))
             return
         }
-        do { try await Task.sleep(for: .seconds(1)) } catch { return }
-        guard await launchWineSteam(extraArguments: ["steam://rungameid/\(game.appID)"],
+        let startedAt = Date()
+        wineSteamLaunchAttempts[key] = startedAt
+        wineSteamLaunchCandidates[key] = nil
+        wineSteamLaunchDiagnostics[key] = nil
+        guard await launchWineSteam(request,
             successMessage: AppMessage("已发送启动请求，正在确认游戏进程…"), missingSteamMessage: AppMessage("未找到游戏所属的 Wine Steam。"),
             allowInstallerFallback: false, contextOverride: context), !Task.isCancelled else { return }
         let launched = await waitForWineSteamGame(game, in: context, excluding: existing, timeout: 30)
         guard !Task.isCancelled else { return }
         if launched {
-            confirmWineSteamGameLaunch(game, message: AppMessage("已确认启动：{1}", "\(game.name)"))
-            if !steamWasRunning { startWineSteamAutoQuitMonitor(for: context) }
+            confirmWineSteamGameLaunch(game, message: AppMessage("已检测到 {1} 的游戏进程。进入游戏后可在设置中确认启动正常。", "\(game.name)"))
+            wineSteamLaunchCandidates[key] = signature
+            Task { [weak self] in
+                // A process can appear several seconds before Unreal writes its crash report.
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                await self?.checkWineSteamStartupDiagnostic(game, context: context, key: key, since: startedAt)
+            }
         } else {
             status = AppMessage("已发送启动请求，但 30 秒内未检测到 {1} 的进程；请在 Steam 客户端中查看提示。", "\(game.name)")
+            await checkWineSteamStartupDiagnostic(game, context: context, key: key, since: startedAt)
         }
     }
 
-    // MARK: - Quit Wine Steam after its games exit
-
-    private func startWineSteamAutoQuitMonitor(for context: WineSteamEntryContext) {
-        guard autoQuitWineSteamAfterGame else { return }
-        let key = context.prefixPath
-        // One monitor per Prefix observes every game in it.
-        guard wineSteamAutoQuitTasks[key] == nil else { return }
-        let id = UUID()
-        let task = Task { [weak self] in
-            await self?.monitorWineSteamSession(context)
-            guard let self, self.wineSteamAutoQuitTasks[key]?.id == id else { return }
-            self.wineSteamAutoQuitTasks[key] = nil
-        }
-        wineSteamAutoQuitTasks[key] = (id, task)
-    }
-
-    private func cancelWineSteamAutoQuitMonitors() {
-        for entry in wineSteamAutoQuitTasks.values { entry.task.cancel() }
-        wineSteamAutoQuitTasks.removeAll()
-    }
-
-    private func monitorWineSteamSession(_ context: WineSteamEntryContext) async {
-        let prefix = context.prefixPath
-        var idleSince: Date?
-        while !Task.isCancelled {
-            do { try await Task.sleep(for: WineSteamAutoQuitPolicy.pollInterval) } catch { return }
-            guard autoQuitWineSteamAfterGame else { return }
-            let observation = await Task.detached(priority: .utility) { () -> WineSteamAutoQuitPolicy.Observation in
-                let observed = WineSteamProcessService.sessionObservation(in: prefix)
-                guard observed == .idle else { return observed }
-                return WineSteamActivity.isBusy(context: context) ? .steamBusy : .idle
-            }.value
-            guard !Task.isCancelled else { return }
-            switch WineSteamAutoQuitPolicy.decide(observation, idleSince: idleSince, now: Date()) {
-            case .stopMonitoring:
-                return
-            case .keepWaiting(let since):
-                idleSince = since
-            case .requestShutdown:
-                if await quitIdleWineSteam(context) { return }
-                idleSince = nil
-            }
-        }
-    }
-
-    /// true when monitoring is finished (Steam quit, or Shiori gave up);
-    /// false when a game or a user operation appeared and monitoring goes on.
-    private func quitIdleWineSteam(_ context: WineSteamEntryContext) async -> Bool {
-        let prefix = context.prefixPath
-        guard launchingWineSteamAppIDs.isEmpty, steamOperations.active == nil else { return false }
-        // Authoritative check, including processes started without
-        // WINEPREFIX, and Steam must not still be syncing or downloading.
-        let safeToQuit = await Task.detached(priority: .utility) { () -> Bool in
-            guard let others = WineSteamProcessService.nonClientProcessesResult(in: prefix), others.isEmpty else { return false }
-            return !WineSteamActivity.isBusy(context: context)
+    private func checkWineSteamStartupDiagnostic(_ game: SteamLibraryGame, context: WineSteamEntryContext,
+                                                key: String, since: Date) async {
+        let diagnostic = await Task.detached(priority: .utility) {
+            WineSteamStartupDiagnostic.recent(installDir: game.installDir, prefix: context.prefixPath, since: since)
         }.value
-        guard !Task.isCancelled, safeToQuit,
-              launchingWineSteamAppIDs.isEmpty, steamOperations.active == nil else { return false }
-        let preferred = preferredWineBinaryPath
-        let requested = await Task.detached(priority: .utility) { () -> Bool in
-            guard let wine = RuntimeManager.resolveWineBinary(preferred: preferred) else { return false }
-            return WineSteamProcessService.requestGracefulShutdown(context: context, wineBinary: wine)
-        }.value
-        guard requested else { return true }
-        status = AppMessage("游戏已结束，正在关闭由 Shiori 启动的 Wine Steam…")
-
-        let deadline = Date().addingTimeInterval(WineSteamAutoQuitPolicy.shutdownTimeout)
-        while Date() < deadline {
-            do { try await Task.sleep(for: .seconds(2)) } catch { return true }
-            let mains = await Task.detached(priority: .utility) {
-                WineSteamProcessService.mainClientPIDs(in: prefix)
-            }.value
-            guard !Task.isCancelled else { return true }
-            guard mains.isEmpty else { continue }
-            // Steam has quit: remove helpers and the Prefix shell it left behind.
-            if steamOperations.active == nil, let lease = beginSteamOperation(.stopping) {
-                _ = await Task.detached(priority: .utility) {
-                    WineSteamProcessService.clearStaleShell(in: prefix)
-                }.value
-                isWineSteamRunning = false
-                status = AppMessage("游戏已结束，已关闭 Wine Steam。")
-                finishSteamOperation(lease)
-            }
-            return true
+        guard !Task.isCancelled, wineSteamLaunchAttempts[key] == since else { return }
+        wineSteamLaunchAttempts[key] = nil
+        if let diagnostic {
+            wineSteamLaunchCandidates[key] = nil
+            wineSteamLaunchDiagnostics[key] = diagnostic
         }
-        // Status text is looked up verbatim for translation, so it is literal.
-        status = AppMessage("Wine Steam 未在 60 秒内退出，已保持运行。")
-        return true
     }
 
     private func waitForWineSteamClient(in context: WineSteamEntryContext, timeout: TimeInterval) async -> Bool {
@@ -1236,7 +1174,7 @@ final class AppStore: ObservableObject {
 
     @discardableResult
     private func launchWineSteam(
-        extraArguments: [String],
+        _ request: WineSteamLaunchRequest,
         successMessage: AppMessage?,
         missingSteamMessage: AppMessage,
         allowInstallerFallback: Bool,
@@ -1270,39 +1208,35 @@ final class AppStore: ObservableObject {
         }
 
         var cleanupCount = 0
-        var arguments = extraArguments
-        var reopenedExistingClient = false
+        var compatNotice: String?
         let existingSteamPIDs = await Task.detached(priority: .utility) {
             WineSteamProcessService.mainClientPIDs(in: context.prefixPath)
         }.value
         guard !Task.isCancelled else { return false }
-        var compatNotice: String?
-        if existingSteamPIDs.isEmpty {
+        // A client may have appeared since the game dispatcher's first probe.
+        // Use it without asking it to show the main window.
+        guard let arguments = request.arguments(clientPIDs: existingSteamPIDs) else {
+            isWineSteamRunning = true
+            return true
+        }
+        let clientRunning = !existingSteamPIDs.isEmpty
+        let reopenedExistingClient = clientRunning && request == .openClient
+        if !clientRunning {
             // Steam 未运行时补齐兼容层，避免与运行中的客户端竞争注册表和 DLL。
             compatNotice = await applyWineSteamCompatibility(context: context, wineBinary: wineBinary, force: false)
             guard !Task.isCancelled, permitRuntimeLaunch() else { return false }
         }
-        if extraArguments.isEmpty {
-            if existingSteamPIDs.isEmpty {
-                cleanupCount = await Task.detached(priority: .userInitiated) {
-                    WineSteamProcessService.clearStaleShell(in: context.prefixPath)
-                }.value
-                guard !Task.isCancelled else { return false }
-            } else {
-                // 客户端还活着，多半只是主窗口被关掉了（Steam 关窗＝隐藏到托盘）。
-                // 这时再起一个客户端没有意义，而什么都不做又会让用户只能杀进程重开，
-                // 所以把 steam://open/main 转交给现有实例，由它重新显示主窗口。
-                arguments = WineSteamDockReopenPolicy.clientEntryArguments(
-                    steamMainClientPIDs: existingSteamPIDs
-                )
-                reopenedExistingClient = true
-                lastWineSteamWindowReopenRequestAt = Date()
-            }
+        if !clientRunning && (request == .openClient || request == .prepareClientForGame) {
+            cleanupCount = await Task.detached(priority: .userInitiated) {
+                WineSteamProcessService.clearStaleShell(in: context.prefixPath)
+            }.value
+            guard !Task.isCancelled else { return false }
         }
+        if reopenedExistingClient { lastWineSteamWindowReopenRequestAt = Date() }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: wineBinary)
-        process.arguments = [context.steamExePath, "-no-cef-sandbox", "-foreground"] + arguments
+        process.arguments = [context.steamExePath] + arguments
         process.currentDirectoryURL = URL(fileURLWithPath: context.steamExePath).deletingLastPathComponent()
         // Steam 及由它启动的游戏的输出写入日志，便于排查 Steam 启动游戏的问题。
         let logHandle = wineSteamLogHandle(arguments: process.arguments ?? [], prefixPath: context.prefixPath)
@@ -1317,7 +1251,8 @@ final class AppStore: ObservableObject {
         env["WINEDEBUG"] = wineSteamCompat.diagnosticLogging ? "err+all,fixme-all" : "-all"
         if !wineSteamCompat.diagnosticLogging { env["MVK_CONFIG_LOG_LEVEL"] = "0" }
         env.removeValue(forKey: "WINEDLLOVERRIDES")
-        if let adapter = WineDockIcons.adapter {
+        // Games started by a running client inherit that client's environment.
+        if !request.relaysGame(toRunningClient: clientRunning), let adapter = WineDockIcons.adapter {
             let games = wineSteamGames.filter {
                 SteamLibraryRouting.context(for: $0, bindings: steamLibraryBindings)?.prefixPath == context.prefixPath
             }
@@ -1378,6 +1313,76 @@ final class AppStore: ObservableObject {
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private func wineSteamGameProfileKey(_ game: SteamLibraryGame) -> String? {
+        guard let context = contextForSteamGame(game) else { return nil }
+        return WineSteamGameProfile.key(appID: game.appID, prefix: context.prefixPath)
+    }
+
+    private func wineSteamGameSignature(_ game: SteamLibraryGame, key: String) -> WineSteamGameProfile.Signature {
+        let settings = wineSteamCompat
+        let checkedRuntime = runtimeReport.resolvedWineBinaryPath
+        let runtime = RuntimeManager.resolveBundledWineBinary()
+            ?? (checkedRuntime.isEmpty ? preferredWineBinaryPath : checkedRuntime)
+        let binary = URL(fileURLWithPath: runtime).resolvingSymlinksInPath()
+        let modified = (try? binary.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate?.timeIntervalSince1970 ?? 0
+        let stored = wineSteamGameProfiles[key]
+        let renderer = WineSteamGameProfile.renderer(manual: stored?.renderer, appID: game.appID,
+                                                     compatibilityEnabled: settings.enabled)
+        let signature = WineSteamGameProfile.Signature(
+            gameBuild: game.buildID, wineRuntime: "\(binary.path)|\(modified)", renderer: renderer,
+            d3d11Backend: WineSteamGameProfile.backend(manual: settings.perGameBackend[game.appID],
+                                                      appID: game.appID) ?? settings.d3d11Backend,
+            compatibilityEnabled: settings.enabled, nativeVCRuntime: settings.vcRuntimeNativeFirst,
+            cpuVideoOutput: settings.cpuVideoOutput)
+        return stored?.resolve(signature) ?? signature
+    }
+
+    func wineSteamGameRenderer(_ game: SteamLibraryGame) -> WineSteamGameRenderer? {
+        wineSteamGameProfileKey(game).flatMap { wineSteamGameProfiles[$0]?.renderer }
+    }
+
+    func setWineSteamGameRenderer(_ renderer: WineSteamGameRenderer?, for game: SteamLibraryGame) {
+        guard let key = wineSteamGameProfileKey(game) else { return }
+        wineSteamGameProfiles[key] = renderer.map { WineSteamGameProfile(renderer: $0) }
+        wineSteamLaunchCandidates[key] = nil
+        wineSteamLaunchAttempts[key] = nil
+        wineSteamLaunchDiagnostics[key] = nil
+        save()
+    }
+
+    func wineSteamGameDiagnostic(_ game: SteamLibraryGame) -> WineSteamStartupDiagnostic? {
+        wineSteamGameProfileKey(game).flatMap { wineSteamLaunchDiagnostics[$0] }
+    }
+
+    func canConfirmWineSteamGameProfile(_ game: SteamLibraryGame) -> Bool {
+        guard let key = wineSteamGameProfileKey(game), let candidate = wineSteamLaunchCandidates[key] else { return false }
+        return candidate == wineSteamGameSignature(game, key: key)
+    }
+
+    func wineSteamGameProfileIsConfirmed(_ game: SteamLibraryGame) -> Bool {
+        guard let key = wineSteamGameProfileKey(game), let saved = wineSteamGameProfiles[key]?.confirmed else { return false }
+        return saved == wineSteamGameSignature(game, key: key)
+    }
+
+    func resetWineSteamGameConfirmation(_ game: SteamLibraryGame) {
+        guard let key = wineSteamGameProfileKey(game), wineSteamGameProfiles[key]?.confirmed != nil else { return }
+        wineSteamGameProfiles[key]?.confirmed = nil
+        wineSteamLaunchCandidates[key] = nil
+        wineSteamLaunchAttempts[key] = nil
+        wineSteamLaunchDiagnostics[key] = nil
+        save()
+    }
+
+    func confirmWineSteamGameProfile(_ game: SteamLibraryGame) {
+        guard canConfirmWineSteamGameProfile(game), let key = wineSteamGameProfileKey(game),
+              let candidate = wineSteamLaunchCandidates.removeValue(forKey: key) else { return }
+        var profile = wineSteamGameProfiles[key] ?? WineSteamGameProfile()
+        profile.confirmed = candidate
+        wineSteamGameProfiles[key] = profile
+        save()
+    }
+
     func perGameBackend(for game: SteamLibraryGame) -> WineGraphicsBackend? {
         wineSteamCompat.perGameBackend[game.appID]
     }
@@ -1420,14 +1425,15 @@ final class AppStore: ObservableObject {
     private func applyWineSteamCompatibility(context: WineSteamEntryContext, wineBinary: String, force: Bool) async -> String? {
         let settings = wineSteamCompat
         let games = wineSteamGames.filter {
-            settings.perGameBackend[$0.appID] != nil
+            WineSteamGameProfile.backend(manual: settings.perGameBackend[$0.appID], appID: $0.appID) != nil
                 && SteamLibraryRouting.context(for: $0, bindings: steamLibraryBindings)?.prefixPath == context.prefixPath
         }
         let prefix = URL(fileURLWithPath: context.prefixPath, isDirectory: true)
         let result: Result<WineSteamCompatReport, Error> = await Task.detached(priority: .userInitiated) {
             let layers = AppStore.availableCompatLayers(wineBinary: wineBinary)
             let targets = games.compactMap { game -> WineSteamCompatPerGameTarget? in
-                guard let backend = settings.perGameBackend[game.appID] else { return nil }
+                guard let backend = WineSteamGameProfile.backend(manual: settings.perGameBackend[game.appID],
+                                                                 appID: game.appID) else { return nil }
                 return WineSteamCompatPerGameTarget(appID: game.appID, backend: backend,
                     executables: WineSteamCompatibility.executableTargets(installPath: game.installPath))
             }
@@ -1536,7 +1542,6 @@ final class AppStore: ObservableObject {
     }
 
     func stopWineSteamProcesses() {
-        cancelWineSteamAutoQuitMonitors()
         if steamOperations.cancelLaunch() {
             launchingWineSteamAppIDs.removeAll()
             isSteamLibraryBusy = false
@@ -2219,7 +2224,7 @@ final class AppStore: ObservableObject {
             if let task = wineSteamDockActivationTask { steamOperations.track(task, for: lease) }
             defer { finishSteamOperation(lease) }
             lastWineSteamWindowReopenRequestAt = now
-            _ = await launchWineSteam(extraArguments: [WineSteamDockReopenPolicy.showMainWindowURL],
+            _ = await launchWineSteam(.clientURL(WineSteamDockReopenPolicy.showMainWindowURL),
                 successMessage: AppMessage("已通过程序坞请求重新显示 Wine Steam 主窗口。"),
                 missingSteamMessage: AppMessage("未找到当前程序坞图标所属的 Wine Steam。"),
                 allowInstallerFallback: false, contextOverride: context)

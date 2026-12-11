@@ -98,6 +98,10 @@ Windows 游戏常见乱码问题通常和 locale / 字体有关。Shiori 在游�
 
 从 Shiori 启动 Wine Steam 时，同一 Prefix 的客户端和界面辅助进程只保留一个 Steam Dock 入口，Overlay 与错误报告进程隐藏独立入口。游戏保留自己的 Dock 入口，并离线读取对应 EXE 的图标；没有可读取的图标时沿用 Wine 原有图标。旧的后台进程须退出后重新启动才会应用。此规则不更改全局 Dock 设置，也不影响独立启动的 Wine。
 
+游戏退出后，Wine Steam 会保持运行。需要关闭时，可在 Steam 菜单中选择「退出」，也可打开 Shiori 的 **Wine Steam → 客户端管理 → 结束进程**。
+
+Shiori 按游戏和 Wine Steam 环境记录启动设置。首次启动会使用已知兼容配置或游戏默认值。进入游戏后，可在设置页的对应游戏行点击「确认启动正常」。遇到受支持的启动错误时，该行会显示诊断。DX12 库默认可加载，已有的全局屏蔽会在下次从 Shiori 冷启动 Wine Steam 时撤销。
+
 ### 6. Switch 游戏
 
 Shiori 检测到 `.nsp` / `.xci` 后会切到 Switch 模式。Switch 模式不使用 Wine，而是调用原生 Switch 模拟器。Shiori 只负责保存路径和启动模拟器，`prod.keys`、firmware 固件、ROM 都需要你自己准备并在 App 中手动导入或选择。
