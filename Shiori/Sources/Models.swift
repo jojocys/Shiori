@@ -168,8 +168,6 @@ struct GameStoreFile: Codable {
     var wineSteamCompat: WineSteamCompatSettings?
     // 是否已看过“已启用 Wine Steam 兼容层”提示。
     var hasSeenWineSteamCompatNotice: Bool?
-    // 游戏结束后自动关闭由 Shiori 为其启动的 Wine Steam；旧配置缺省为开启。
-    var autoQuitWineSteamAfterGame: Bool? = nil
 }
 
 struct ScanCandidate: Identifiable, Hashable {

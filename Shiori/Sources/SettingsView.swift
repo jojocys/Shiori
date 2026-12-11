@@ -19,7 +19,6 @@ struct SettingsView: View {
                     videoCard
                     perGameCard
                 }
-                autoQuitCard
                 diagnosticsCard
             }
             .padding(24)
@@ -206,16 +205,6 @@ struct SettingsView: View {
                 }
             }
         }
-    }
-
-    private var autoQuitCard: some View {
-        settingRow(
-            title: "游戏结束后自动关闭 Wine Steam",
-            control: AnyView(Toggle("", isOn: $store.autoQuitWineSteamAfterGame).labelsHidden().toggleStyle(.switch)),
-            purpose: "Wine Steam 在没有游戏运行时也会持续占用 CPU 并耗电。开启后，Shiori 为启动游戏而打开的 Wine Steam 会在游戏退出约 20 秒后自动关闭，并清理残留的 Steam 网页进程。",
-            scope: "只针对由 Shiori 启动游戏时顺带打开的 Wine Steam；你事先自己打开的 Wine Steam 不会被关闭。还有其他游戏在运行时也不会关闭。",
-            effect: "通过 Steam 自身的退出流程关闭，云存档会先完成同步。Steam 若在 60 秒内没有退出，Shiori 不会强制结束它。"
-        )
     }
 
     private var diagnosticsCard: some View {
